@@ -14,7 +14,7 @@
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-9.0-blueviolet.svg" alt=".NET 9.0"></a>
   <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/releases"><img src="https://img.shields.io/github/downloads/mmyysnd/Jellyfin-FastSTRM/total?color=green" alt="Downloads"></a>
   <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/stargazers"><img src="https://img.shields.io/github/stars/mmyysnd/Jellyfin-FastSTRM?color=orange" alt="Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/mmyysnd/Jellyfin-FastSTRM" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/mmyysnd/Jellyfin-FastSTRM?label=License" alt="License"></a>
 </p>
 
 ---
