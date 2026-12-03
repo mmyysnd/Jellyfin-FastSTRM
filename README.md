@@ -6,9 +6,10 @@
 
 <p align="center">
   <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/releases"><img src="https://img.shields.io/github/v/release/mmyysnd/Jellyfin-FastSTRM?color=blue&label=Release" alt="Latest Release"></a>
-  <a href="https://jellyfin.org/"><img src="https://img.shields.io/badge/Jellyfin-10.11%2B-purple.svg" alt="Jellyfin Version"></a>
+  <a href="https://jellyfin.org/"><img src="https://img.shields.io/badge/Jellyfin-10.11%20%7C%2012.x-purple.svg" alt="Jellyfin Version"></a>
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-9.0-blueviolet.svg" alt=".NET 9.0"></a>
   <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/releases"><img src="https://img.shields.io/github/downloads/mmyysnd/Jellyfin-FastSTRM/total?color=green" alt="Downloads"></a>
+  <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/stargazers"><img src="https://img.shields.io/github/stars/mmyysnd/Jellyfin-FastSTRM?color=orange" alt="Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/mmyysnd/Jellyfin-FastSTRM" alt="License"></a>
 </p>
 
@@ -155,4 +156,4 @@ FastSTRM 提供了标准 RESTful API（需管理员权限 Token 或已登录会�
 - **Zero-Delay Playback**: Intercepts `IMediaSourceManager` to skip remote `ffprobe` network calls when stream info is already available.
 - **Background Prober**: Full/incremental batch probing and automatic background probing on newly added `.strm` media.
 - **Dashboard UI**: Clean Web management panel in the Jellyfin Dashboard.
-- **Compatibility**: Requires Jellyfin 10.11+ and .NET 9.0.
+- **Compatibility**: Supports Jellyfin 10.11+ and 12.x (built on .NET 9.0).
