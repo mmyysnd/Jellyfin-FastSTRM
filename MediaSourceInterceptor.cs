@@ -30,6 +30,9 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     {
         _inner = inner;
         _logger = logger;
+        _logger.LogInformation(
+            "FastSTRM: MediaSourceInterceptor initialized (wrapping {InnerType}).",
+            inner.GetType().Name);
     }
 
     /// <summary>
@@ -54,17 +57,34 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
         if (item.RunTimeTicks.HasValue && item.RunTimeTicks.Value > 0)
         {
-            _logger.LogDebug(
-                "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
-                item.Name,
-                item.RunTimeTicks.Value);
+            if (allowMediaProbe)
+            {
+                _logger.LogInformation(
+                    "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
+                    item.Name,
+                    item.RunTimeTicks.Value);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "FastSTRM: Passing through .strm playback source for {Name} (allowMediaProbe=false)",
+                    item.Name);
+            }
 
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe: false, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        _logger.LogDebug("FastSTRM: Allowing ffprobe for first-play {Name}", item.Name);
+        if (allowMediaProbe)
+        {
+            _logger.LogInformation("FastSTRM: Allowing ffprobe for first-play {Name}", item.Name);
+        }
+        else
+        {
+            _logger.LogDebug("FastSTRM: Passing through first-play {Name} (allowMediaProbe=false)", item.Name);
+        }
+
         return await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);

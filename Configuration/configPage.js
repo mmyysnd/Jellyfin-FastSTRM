@@ -36,45 +36,79 @@ export default function (view) {
         return isNaN(parsed) || parsed < 0 ? 0 : parsed;
     }
 
+    function formatApiError(err, fallback) {
+        var status = err && err.status;
+        if (status === 409) {
+            return '已有探测任务正在运行或停止中，请稍后再试。';
+        }
+        if (status === 400) {
+            return '请求参数无效，请检查选项后重试。';
+        }
+        if (status) {
+            return fallback + ' (HTTP ' + status + ')';
+        }
+        return fallback;
+    }
+
+    function showErrorAlert(message) {
+        if (window.Dashboard && typeof window.Dashboard.alert === 'function') {
+            Dashboard.alert(message);
+        }
+    }
+
     // ── Data loading ──
 
     function loadSummary() {
-        apiGet('FastStrm/Summary').then(function (data) {
-            lblTotal.textContent = data.Total;
-            lblProbed.textContent = data.Probed;
-            lblUnprobed.textContent = data.Unprobed;
-        });
+        return apiGet('FastStrm/Summary')
+            .then(function (data) {
+                lblTotal.textContent = data.Total;
+                lblProbed.textContent = data.Probed;
+                lblUnprobed.textContent = data.Unprobed;
+            })
+            .catch(function () {
+                lblTotal.textContent = '-';
+                lblProbed.textContent = '-';
+                lblUnprobed.textContent = '-';
+            });
     }
 
     function loadStatus() {
-        apiGet('FastStrm/Probe/Status').then(function (data) {
-            var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
-            lblStatus.textContent = '执行状态: ' + (stateMap[data.State] || data.State);
-            lblCurrentItem.textContent = data.CurrentItem || '-';
+        return apiGet('FastStrm/Probe/Status')
+            .then(function (data) {
+                var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
+                lblStatus.textContent = '执行状态: ' + (stateMap[data.State] || data.State);
+                lblCurrentItem.textContent = data.CurrentItem || '-';
 
-            var pct = data.Total > 0 ? Math.round((data.Processed / data.Total) * 100) : 0;
-            progressBar.style.width = pct + '%';
+                var pct = data.Total > 0 ? Math.round((data.Processed / data.Total) * 100) : 0;
+                progressBar.style.width = pct + '%';
 
-            if (data.State === 'Running' || data.State === 'Stopping') {
-                btnStart.style.display = 'none';
-                btnStop.style.display = 'inline-flex';
-                startPolling();
-            } else {
-                btnStart.style.display = 'inline-flex';
-                btnStop.style.display = 'none';
-                stopPolling();
-                loadSummary();
-            }
-        });
+                if (data.State === 'Running' || data.State === 'Stopping') {
+                    btnStart.style.display = 'none';
+                    btnStop.style.display = 'inline-flex';
+                    startPolling();
+                } else {
+                    btnStart.style.display = 'inline-flex';
+                    btnStop.style.display = 'none';
+                    stopPolling();
+                    loadSummary();
+                }
+            })
+            .catch(function (err) {
+                lblStatus.textContent = formatApiError(err, '执行状态: 获取失败');
+            });
     }
 
     function loadConfig() {
-        ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-            chkAutoProbe.checked = Boolean(config.EnableAutoProbe);
-            txtProbeIntervalMs.value = config.ProbeIntervalMs != null ? config.ProbeIntervalMs : 0;
-            txtProbeBatchSize.value = config.ProbeBatchSize != null ? config.ProbeBatchSize : 0;
-            txtProbeBatchPauseSeconds.value = config.ProbeBatchPauseSeconds != null ? config.ProbeBatchPauseSeconds : 0;
-        });
+        return ApiClient.getPluginConfiguration(pluginId)
+            .then(function (config) {
+                chkAutoProbe.checked = Boolean(config.EnableAutoProbe);
+                txtProbeIntervalMs.value = config.ProbeIntervalMs != null ? config.ProbeIntervalMs : 0;
+                txtProbeBatchSize.value = config.ProbeBatchSize != null ? config.ProbeBatchSize : 0;
+                txtProbeBatchPauseSeconds.value = config.ProbeBatchPauseSeconds != null ? config.ProbeBatchPauseSeconds : 0;
+            })
+            .catch(function (err) {
+                showErrorAlert(formatApiError(err, '加载插件配置失败，请刷新页面重试。'));
+            });
     }
 
     // ── Polling ──
@@ -95,11 +129,12 @@ export default function (view) {
     // ── Event handlers ──
 
     btnStart.addEventListener('click', function () {
-        apiPost('FastStrm/Probe/Start?mode=' + selectMode.value)
+        apiPost('FastStrm/Probe/Start?mode=' + encodeURIComponent(selectMode.value))
             .then(function () {
                 loadStatus();
             })
-            .catch(function () {
+            .catch(function (err) {
+                showErrorAlert(formatApiError(err, '启动预探测任务失败。'));
                 loadStatus();
             });
     });
@@ -109,22 +144,28 @@ export default function (view) {
             .then(function () {
                 loadStatus();
             })
-            .catch(function () {
+            .catch(function (err) {
+                showErrorAlert(formatApiError(err, '停止预探测任务失败。'));
                 loadStatus();
             });
     });
 
     form.addEventListener('submit', function (e) {
         e.preventDefault();
-        ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-            config.EnableAutoProbe = chkAutoProbe.checked;
-            config.ProbeIntervalMs = parseNonNegativeInt(txtProbeIntervalMs.value);
-            config.ProbeBatchSize = parseNonNegativeInt(txtProbeBatchSize.value);
-            config.ProbeBatchPauseSeconds = parseNonNegativeInt(txtProbeBatchPauseSeconds.value);
-            ApiClient.updatePluginConfiguration(pluginId, config).then(function () {
+        ApiClient.getPluginConfiguration(pluginId)
+            .then(function (config) {
+                config.EnableAutoProbe = chkAutoProbe.checked;
+                config.ProbeIntervalMs = parseNonNegativeInt(txtProbeIntervalMs.value);
+                config.ProbeBatchSize = parseNonNegativeInt(txtProbeBatchSize.value);
+                config.ProbeBatchPauseSeconds = parseNonNegativeInt(txtProbeBatchPauseSeconds.value);
+                return ApiClient.updatePluginConfiguration(pluginId, config);
+            })
+            .then(function () {
                 Dashboard.processPluginConfigurationUpdateResult();
+            })
+            .catch(function (err) {
+                showErrorAlert(formatApiError(err, '保存插件配置失败，请稍后重试。'));
             });
-        });
     });
 
     // ── Page lifecycle ──
