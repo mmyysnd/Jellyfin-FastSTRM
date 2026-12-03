@@ -1,3 +1,4 @@
+using System;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -34,12 +35,18 @@ public class FastStrmController : ControllerBase
     [HttpPost("Probe/Start")]
     public ActionResult StartProbe([FromQuery] string mode = "Incremental")
     {
+        if (!string.Equals(mode, "Incremental", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(mode, "Full", StringComparison.OrdinalIgnoreCase))
+        {
+            return BadRequest(new { Message = "Invalid probe mode. Allowed values: Incremental, Full." });
+        }
+
         if (_probeService.StartProbe(mode))
         {
             return NoContent();
         }
 
-        return Conflict(new { Message = "A probe task is already running." });
+        return Conflict(new { Message = "A probe task is already running or stopping." });
     }
 
     /// <summary>
@@ -58,12 +65,13 @@ public class FastStrmController : ControllerBase
     [HttpGet("Probe/Status")]
     public ActionResult GetProbeStatus()
     {
+        var (state, processed, total, currentItem) = _probeService.GetStatus();
         return Ok(new
         {
-            _probeService.State,
-            Processed = _probeService.ProcessedItems,
-            Total = _probeService.TotalItems,
-            CurrentItem = _probeService.CurrentItemName
+            State = state,
+            Processed = processed,
+            Total = total,
+            CurrentItem = currentItem
         });
     }
 }

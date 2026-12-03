@@ -73,6 +73,26 @@
                         <span>Strm入库自动探测</span>
                     </label>
                 </div>
+
+                <div class="inputContainer">
+                    <label class="inputLabel inputLabelUnfocused" for="txtProbeIntervalMs">单文件探测间隔 (毫秒)</label>
+                    <input is="emby-input" type="number" id="txtProbeIntervalMs" min="0" step="100" />
+                    <div class="fieldDescription">每次探测完成后的等待时间，0 表示不限制。115 / 网盘等易触发限流时建议设为 1000 ~ 3000。</div>
+                </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1em;">
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtProbeBatchSize">批次冷却数量 (个)</label>
+                        <input is="emby-input" type="number" id="txtProbeBatchSize" min="0" step="1" />
+                        <div class="fieldDescription">每连续探测 N 个文件触发一次冷却，0 表示关闭。</div>
+                    </div>
+                    <div class="inputContainer">
+                        <label class="inputLabel inputLabelUnfocused" for="txtProbeBatchPauseSeconds">批次冷却时长 (秒)</label>
+                        <input is="emby-input" type="number" id="txtProbeBatchPauseSeconds" min="0" step="1" />
+                        <div class="fieldDescription">达到批次数量后额外等待的秒数，0 表示不暂停。</div>
+                    </div>
+                </div>
+
                 <div>
                     <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                         <span>保存</span>

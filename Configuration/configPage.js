@@ -14,6 +14,9 @@ export default function (view) {
     var progressBar = view.querySelector('#probeProgressBar');
     var lblCurrentItem = view.querySelector('#lblCurrentItem');
     var chkAutoProbe = view.querySelector('#chkEnableAutoProbe');
+    var txtProbeIntervalMs = view.querySelector('#txtProbeIntervalMs');
+    var txtProbeBatchSize = view.querySelector('#txtProbeBatchSize');
+    var txtProbeBatchPauseSeconds = view.querySelector('#txtProbeBatchPauseSeconds');
     var form = view.querySelector('.fastStrmConfigurationForm');
 
     var pollTimer = null;
@@ -26,6 +29,11 @@ export default function (view) {
 
     function apiPost(path) {
         return ApiClient.ajax({ url: ApiClient.getUrl(path), type: 'POST' });
+    }
+
+    function parseNonNegativeInt(value) {
+        var parsed = parseInt(value, 10);
+        return isNaN(parsed) || parsed < 0 ? 0 : parsed;
     }
 
     // ── Data loading ──
@@ -62,7 +70,10 @@ export default function (view) {
 
     function loadConfig() {
         ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-            chkAutoProbe.checked = config.EnableAutoProbe;
+            chkAutoProbe.checked = Boolean(config.EnableAutoProbe);
+            txtProbeIntervalMs.value = config.ProbeIntervalMs != null ? config.ProbeIntervalMs : 0;
+            txtProbeBatchSize.value = config.ProbeBatchSize != null ? config.ProbeBatchSize : 0;
+            txtProbeBatchPauseSeconds.value = config.ProbeBatchPauseSeconds != null ? config.ProbeBatchPauseSeconds : 0;
         });
     }
 
@@ -84,21 +95,32 @@ export default function (view) {
     // ── Event handlers ──
 
     btnStart.addEventListener('click', function () {
-        apiPost('FastStrm/Probe/Start?mode=' + selectMode.value).then(function () {
-            loadStatus();
-        });
+        apiPost('FastStrm/Probe/Start?mode=' + selectMode.value)
+            .then(function () {
+                loadStatus();
+            })
+            .catch(function () {
+                loadStatus();
+            });
     });
 
     btnStop.addEventListener('click', function () {
-        apiPost('FastStrm/Probe/Stop').then(function () {
-            loadStatus();
-        });
+        apiPost('FastStrm/Probe/Stop')
+            .then(function () {
+                loadStatus();
+            })
+            .catch(function () {
+                loadStatus();
+            });
     });
 
     form.addEventListener('submit', function (e) {
         e.preventDefault();
         ApiClient.getPluginConfiguration(pluginId).then(function (config) {
             config.EnableAutoProbe = chkAutoProbe.checked;
+            config.ProbeIntervalMs = parseNonNegativeInt(txtProbeIntervalMs.value);
+            config.ProbeBatchSize = parseNonNegativeInt(txtProbeBatchSize.value);
+            config.ProbeBatchPauseSeconds = parseNonNegativeInt(txtProbeBatchPauseSeconds.value);
             ApiClient.updatePluginConfiguration(pluginId, config).then(function () {
                 Dashboard.processPluginConfigurationUpdateResult();
             });

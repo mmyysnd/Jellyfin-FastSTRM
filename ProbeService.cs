@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
+using FastSTRM.Configuration;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.IO;
@@ -15,17 +18,28 @@ namespace FastSTRM;
 
 /// <summary>
 /// Background service that provides library-wide .strm pre-probing
-/// and automatic probing of newly added items.
+/// and serialized automatic probing of newly added items.
 /// </summary>
 public sealed class ProbeService : IHostedService, IDisposable
 {
     private readonly ILibraryManager _libraryManager;
     private readonly IDirectoryService _directoryService;
     private readonly ILogger<ProbeService> _logger;
+    private readonly Func<PluginConfiguration?> _configProvider;
+    private readonly Func<BaseItem, CancellationToken, Task>? _probeExecutor;
+
+    private readonly object _lock = new();
+    private readonly SemaphoreSlim _probeGate = new(1, 1);
+    private readonly Channel<BaseItem> _autoProbeQueue = Channel.CreateUnbounded<BaseItem>(
+        new UnboundedChannelOptions { SingleReader = true });
+    private readonly ConcurrentDictionary<Guid, byte> _queuedAutoProbeIds = new();
 
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _shutdownCts;
     private Task? _probeTask;
-    private readonly object _lock = new();
+    private Task? _autoProbeTask;
+    private DateTime _nextAllowedProbeUtc = DateTime.MinValue;
+    private int _completedProbeCount;
 
     /// <summary>Gets the current task state: Idle, Running, or Stopping.</summary>
     public string State { get; private set; } = "Idle";
@@ -43,55 +57,98 @@ public sealed class ProbeService : IHostedService, IDisposable
         ILibraryManager libraryManager,
         IDirectoryService directoryService,
         ILogger<ProbeService> logger)
+        : this(libraryManager, directoryService, logger, () => Plugin.Instance?.Configuration, null)
+    {
+    }
+
+    internal ProbeService(
+        ILibraryManager libraryManager,
+        IDirectoryService directoryService,
+        ILogger<ProbeService> logger,
+        Func<PluginConfiguration?> configProvider,
+        Func<BaseItem, CancellationToken, Task>? probeExecutor = null)
     {
         _libraryManager = libraryManager;
         _directoryService = directoryService;
         _logger = logger;
+        _configProvider = configProvider;
+        _probeExecutor = probeExecutor;
     }
 
     // ── IHostedService lifecycle ──
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        lock (_lock)
+        {
+            _shutdownCts?.Dispose();
+            _shutdownCts = new CancellationTokenSource();
+            var shutdownToken = _shutdownCts.Token;
+            _autoProbeTask = Task.Run(() => RunAutoProbeWorkerAsync(shutdownToken), CancellationToken.None);
+        }
+
         _libraryManager.ItemAdded += OnItemAdded;
+        _logger.LogInformation("FastSTRM: ProbeService started.");
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken)
+    public async Task StopAsync(CancellationToken cancellationToken)
     {
         _libraryManager.ItemAdded -= OnItemAdded;
         StopProbe();
-        return Task.CompletedTask;
+
+        Task? probeTask;
+        Task? autoProbeTask;
+        lock (_lock)
+        {
+            _autoProbeQueue.Writer.TryComplete();
+            _shutdownCts?.Cancel();
+            probeTask = _probeTask;
+            autoProbeTask = _autoProbeTask;
+        }
+
+        var tasks = new[] { probeTask, autoProbeTask }.Where(t => t is not null).Cast<Task>().ToArray();
+        if (tasks.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(tasks).WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Host shutdown timed out or was cancelled.
+            }
+        }
     }
 
     // ── Auto-probe on item added ──
 
-    private void OnItemAdded(object? sender, ItemChangeEventArgs e)
+    internal void OnItemAdded(object? sender, ItemChangeEventArgs e)
     {
-        var config = Plugin.Instance?.Configuration;
+        var config = _configProvider();
         if (config is not { EnableAutoProbe: true })
         {
             return;
         }
 
         var item = e.Item;
-        if (!IsStrmItem(item) || HasStreamInfo(item))
+        if (item is null || !IsStrmItem(item) || HasStreamInfo(item))
         {
             return;
         }
 
-        _ = Task.Run(async () =>
+        if (item.Id != Guid.Empty && !_queuedAutoProbeIds.TryAdd(item.Id, 0))
         {
-            try
+            return;
+        }
+
+        if (!_autoProbeQueue.Writer.TryWrite(item))
+        {
+            if (item.Id != Guid.Empty)
             {
-                _logger.LogInformation("FastSTRM: Auto-probing new item {Name}", item.Name);
-                await ProbeItemAsync(item, CancellationToken.None).ConfigureAwait(false);
+                _queuedAutoProbeIds.TryRemove(item.Id, out _);
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "FastSTRM: Auto-probe failed for {Name}", item.Name);
-            }
-        });
+        }
     }
 
     // ── Public API ──
@@ -107,14 +164,25 @@ public sealed class ProbeService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// Starts a probe task. Returns false if one is already running.
+    /// Returns an atomic snapshot of the current batch probe task status.
+    /// </summary>
+    public (string State, int Processed, int Total, string CurrentItem) GetStatus()
+    {
+        lock (_lock)
+        {
+            return (State, ProcessedItems, TotalItems, CurrentItemName);
+        }
+    }
+
+    /// <summary>
+    /// Starts a probe task. Returns false if one is already running or stopping.
     /// </summary>
     /// <param name="mode">"Incremental" or "Full".</param>
     public bool StartProbe(string mode)
     {
         lock (_lock)
         {
-            if (State == "Running")
+            if (State != "Idle")
             {
                 return false;
             }
@@ -132,7 +200,7 @@ public sealed class ProbeService : IHostedService, IDisposable
 
             _cts = new CancellationTokenSource();
             var ct = _cts.Token;
-            _probeTask = Task.Run(() => RunProbeAsync(items, ct));
+            _probeTask = Task.Run(() => RunProbeAsync(items, ct), CancellationToken.None);
             return true;
         }
     }
@@ -152,7 +220,81 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
     }
 
+    /// <summary>
+    /// Calculates the post-probe cooldown delay for the given configuration and completed count.
+    /// </summary>
+    internal static TimeSpan CalculatePostProbeDelay(PluginConfiguration? config, int completedCount)
+    {
+        if (config is null)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var interval = config.ProbeIntervalMs > 0
+            ? TimeSpan.FromMilliseconds(config.ProbeIntervalMs)
+            : TimeSpan.Zero;
+
+        var batchPause = config.ProbeBatchSize > 0
+            && config.ProbeBatchPauseSeconds > 0
+            && completedCount > 0
+            && completedCount % config.ProbeBatchSize == 0
+                ? TimeSpan.FromSeconds(config.ProbeBatchPauseSeconds)
+                : TimeSpan.Zero;
+
+        return batchPause > interval ? batchPause : interval;
+    }
+
     // ── Internal ──
+
+    private async Task RunAutoProbeWorkerAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var item in _autoProbeQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                try
+                {
+                    if (_configProvider() is not { EnableAutoProbe: true } || HasStreamInfo(item))
+                    {
+                        continue;
+                    }
+
+                    await ExecuteSerializedProbeAsync(
+                        item,
+                        () =>
+                        {
+                            if (_configProvider() is not { EnableAutoProbe: true } || HasStreamInfo(item))
+                            {
+                                return false;
+                            }
+
+                            _logger.LogInformation("FastSTRM: Auto-probing new item {Name}", item.Name);
+                            return true;
+                        },
+                        ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "FastSTRM: Auto-probe failed for {Name}", item.Name);
+                }
+                finally
+                {
+                    if (item.Id != Guid.Empty)
+                    {
+                        _queuedAutoProbeIds.TryRemove(item.Id, out _);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal host shutdown.
+        }
+    }
 
     private async Task RunProbeAsync(List<BaseItem> items, CancellationToken ct)
     {
@@ -165,24 +307,44 @@ public sealed class ProbeService : IHostedService, IDisposable
                     break;
                 }
 
-                CurrentItemName = item.Name ?? item.Path ?? string.Empty;
-                _logger.LogInformation("FastSTRM: Probing [{Index}/{Total}] {Name}",
-                    ProcessedItems + 1, TotalItems, CurrentItemName);
+                var itemName = item.Name ?? item.Path ?? string.Empty;
+                int index;
+                int total;
+                lock (_lock)
+                {
+                    CurrentItemName = itemName;
+                    index = ProcessedItems + 1;
+                    total = TotalItems;
+                }
 
                 try
                 {
-                    await ProbeItemAsync(item, ct).ConfigureAwait(false);
+                    await ExecuteSerializedProbeAsync(
+                        item,
+                        () =>
+                        {
+                            _logger.LogInformation(
+                                "FastSTRM: Probing [{Index}/{Total}] {Name}",
+                                index,
+                                total,
+                                itemName);
+                            return true;
+                        },
+                        ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     break;
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "FastSTRM: Probe failed for {Name}, skipping", CurrentItemName);
+                    _logger.LogWarning(ex, "FastSTRM: Probe failed for {Name}, skipping", itemName);
                 }
 
-                ProcessedItems++;
+                lock (_lock)
+                {
+                    ProcessedItems++;
+                }
             }
         }
         finally
@@ -197,12 +359,76 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
     }
 
+    private async Task ExecuteSerializedProbeAsync(
+        BaseItem item,
+        Func<bool> beforeProbe,
+        CancellationToken ct)
+    {
+        await _probeGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var wait = _nextAllowedProbeUtc - DateTime.UtcNow;
+            if (wait > TimeSpan.Zero)
+            {
+                _logger.LogDebug(
+                    "FastSTRM: Waiting {DelayMs} ms before next probe for {Name}",
+                    (int)Math.Ceiling(wait.TotalMilliseconds),
+                    item.Name ?? item.Path ?? string.Empty);
+                await Task.Delay(wait, ct).ConfigureAwait(false);
+            }
+
+            if (!beforeProbe())
+            {
+                return;
+            }
+
+            try
+            {
+                await ProbeItemAsync(item, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Apply cooldown even if the probe threw a non-cancellation error, since a request was sent.
+                if (!ct.IsCancellationRequested)
+                {
+                    _completedProbeCount++;
+                    var delay = CalculatePostProbeDelay(_configProvider(), _completedProbeCount);
+                    if (delay > TimeSpan.Zero)
+                    {
+                        _nextAllowedProbeUtc = DateTime.UtcNow + delay;
+                        if (delay >= TimeSpan.FromSeconds(1))
+                        {
+                            _logger.LogInformation(
+                                "FastSTRM: Rate-limit cooldown {DelaySeconds:0.##}s after {Count} probe(s)",
+                                delay.TotalSeconds,
+                                _completedProbeCount);
+                        }
+                    }
+                    else
+                    {
+                        _nextAllowedProbeUtc = DateTime.MinValue;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _probeGate.Release();
+        }
+    }
+
     /// <summary>
     /// Triggers the official Jellyfin metadata refresh with remote content probing
     /// for a single item. This writes real probe data into the database.
     /// </summary>
     private async Task ProbeItemAsync(BaseItem item, CancellationToken ct)
     {
+        if (_probeExecutor is not null)
+        {
+            await _probeExecutor(item, ct).ConfigureAwait(false);
+            return;
+        }
+
         await item.RefreshMetadata(
             new MetadataRefreshOptions(_directoryService)
             {
@@ -233,6 +459,14 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     public void Dispose()
     {
-        _cts?.Dispose();
+        lock (_lock)
+        {
+            _cts?.Dispose();
+            _cts = null;
+            _shutdownCts?.Dispose();
+            _shutdownCts = null;
+        }
+
+        _probeGate.Dispose();
     }
 }
