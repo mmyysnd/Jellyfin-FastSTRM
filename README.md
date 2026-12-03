@@ -66,10 +66,23 @@
 
 ## 📦 安装与部署 (Installation)
 
-### 方式一：直接下载 Release 安装（推荐）
+### 方式一：通过 Jellyfin 插件存储库安装（推荐）
 
-1. 前往 [Releases 页面](https://github.com/mmyysnd/Jellyfin-FastSTRM/releases) 下载最新的 `FastSTRM.dll` 或 `FastSTRM.zip`。
-2. 在 Jellyfin 插件目录中新建 `FastSTRM` 文件夹，并将 `FastSTRM.dll` 放入其中：
+支持在 Jellyfin 后台直接安装、更新，并正常展示插件详情与版本历史：
+
+1. 登录 Jellyfin 管理员账号，进入 **控制台 -> 插件 -> 存储库** 选项卡。
+2. 点击 **+** 添加存储库：
+   - **存储库名称**：`FastSTRM`
+   - **存储库 URL**：`https://raw.githubusercontent.com/mmyysnd/Jellyfin-FastSTRM/main/manifest.json`
+3. 保存后切换到 **目录** 选项卡，搜索并点击安装 **FastSTRM**。
+4. **重启 Jellyfin 服务** 即可激活插件。
+
+---
+
+### 方式二：手动下载 Release 安装
+
+1. 前往 [Releases 页面](https://github.com/mmyysnd/Jellyfin-FastSTRM/releases) 下载最新的 `FastSTRM.zip`（推荐，内含 `FastSTRM.dll` 与 `meta.json`）或 `FastSTRM.dll`。
+2. 在 Jellyfin 插件目录中新建 `FastSTRM` 文件夹，并将解压后的文件（至少包含 `FastSTRM.dll` 和 `meta.json`）放入其中：
 
 | 运行环境 | 常见插件路径 (Plugin Path) |
 | :--- | :--- |
@@ -79,13 +92,13 @@
 | **Windows 便携版 / 用户模式** | `%LOCALAPPDATA%\jellyfin\plugins\FastSTRM\FastSTRM.dll` |
 
 3. **重启 Jellyfin 服务**。
-4. 登录 Jellyfin 管理员账号，进入 **控制台 -> 插件**，即可看到 **FastSTRM** 已激活。
+4. 登录 Jellyfin 管理员账号，进入 **控制台 -> 插件**，即可看到 **FastSTRM** 已激活（若同时添加了方式一中的存储库 URL，手动安装的插件也可正常获取更新与详情）。
 
 > **从 v2.x 升级提醒**：由于 v3.0.0 起变更了插件 GUID，升级前请先**彻底停止 Jellyfin 服务**，删除旧版 `FastSTRM` 插件目录后再放入新版文件并重启，以免残留旧目录引起版本冲突或状态卡在 `Restart`。
 
 ---
 
-### 方式二：从源码编译构建
+### 方式三：从源码编译构建
 
 系统需安装 [.NET 9.0 SDK](https://dotnet.microsoft.com/download/dotnet/9.0)。
 

@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag name (e.g. v3.0.0)'
+        description: 'Tag name (e.g. v3.1.0)'
         required: true
-        default: 'v3.0.0'
+        default: 'v3.1.0'
 
 permissions:
   contents: write
@@ -42,17 +42,20 @@ jobs:
           cp build.yaml release-pkg/
           zip -j FastSTRM.zip release-pkg/*
           cp bin/Release/net9.0/FastSTRM.dll ./FastSTRM.dll
+          ZIP_MD5=$(md5sum FastSTRM.zip | awk '{print $1}')
+          echo "ZIP_MD5=${ZIP_MD5}" >> "$GITHUB_ENV"
 
       - name: Extract Release Notes
         id: notes
         run: |
-          # Extract release notes for current tag from CHANGELOG.md
           VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
           CLEAN_VER="${VERSION#v}"
-          
+          echo "RELEASE_TAG=${VERSION}" >> "$GITHUB_ENV"
+          echo "CLEAN_VER=${CLEAN_VER}" >> "$GITHUB_ENV"
+
           if grep -q "## \[$CLEAN_VER\]" CHANGELOG.md; then
             awk -v ver="## [$CLEAN_VER]" '
-              $0 ~ ver { flag=1; next }
+              index($0, ver) == 1 { flag=1; next }
               flag && /^## \[/ { flag=0 }
               flag { print }
             ' CHANGELOG.md > RELEASE_NOTES.md
@@ -63,8 +66,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
-          name: Jellyfin-FastSTRM ${{ github.event.inputs.tag_name || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Jellyfin-FastSTRM ${{ env.RELEASE_TAG }}
           body_path: RELEASE_NOTES.md
           draft: false
           prerelease: false
@@ -73,3 +76,77 @@ jobs:
             FastSTRM.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update Plugin Repository Manifest
+        run: |
+          cp meta.json /tmp/meta.json
+          cp RELEASE_NOTES.md /tmp/RELEASE_NOTES.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+
+          python3 - << 'EOF'
+          import json
+          import os
+          from datetime import datetime, timezone
+
+          with open("/tmp/meta.json", "r", encoding="utf-8") as f:
+              meta = json.load(f)
+
+          with open("/tmp/RELEASE_NOTES.md", "r", encoding="utf-8") as f:
+              changelog = f.read().strip()
+
+          tag = os.environ["RELEASE_TAG"]
+          clean_ver = os.environ["CLEAN_VER"]
+          parts = clean_ver.split(".")
+          while len(parts) < 4:
+              parts.append("0")
+          manifest_ver = ".".join(parts[:4])
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          zip_md5 = os.environ["ZIP_MD5"]
+          timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          manifest_path = "manifest.json"
+          if os.path.exists(manifest_path):
+              with open(manifest_path, "r", encoding="utf-8") as f:
+                  manifest = json.load(f)
+          else:
+              manifest = []
+
+          entry = next((p for p in manifest if p.get("guid") == meta["guid"]), None)
+          if entry is None:
+              entry = {"guid": meta["guid"], "versions": []}
+              manifest.append(entry)
+
+          entry["name"] = meta["name"]
+          entry["description"] = meta["description"]
+          entry["overview"] = meta["overview"]
+          entry["owner"] = meta["owner"]
+          entry["category"] = meta["category"]
+
+          new_version = {
+              "version": manifest_ver,
+              "changelog": changelog,
+              "targetAbi": meta["targetAbi"],
+              "sourceUrl": f"https://github.com/{repo}/releases/download/{tag}/FastSTRM.zip",
+              "checksum": zip_md5,
+              "timestamp": timestamp,
+          }
+
+          versions = [v for v in entry.get("versions", []) if v.get("version") != manifest_ver]
+          versions.insert(0, new_version)
+          entry["versions"] = versions
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          EOF
+
+          if ! git diff --quiet manifest.json; then
+            git add manifest.json
+            git commit -m "chore: update manifest.json for ${RELEASE_TAG} [skip ci]"
+            git push origin main
+          fi

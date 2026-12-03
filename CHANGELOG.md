@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.1.0] - 2026-12-03
+
+### ✨ Added & Improved
+- **新增 Jellyfin 插件存储库支持 (`manifest.json`)**：
+  - 在仓库根目录提供标准 `manifest.json` 清单，并更新 GitHub Actions 发版流程自动维护版本历史与 MD5 校验。
+  - 支持在 Jellyfin **控制台 -> 插件 -> 存储库** 中添加 `https://raw.githubusercontent.com/mmyysnd/Jellyfin-FastSTRM/main/manifest.json` 一键安装、检查更新及展示完整开发者与版本信息，消除手动安装详情页报错提示（#1）。
+- **新增探测间隔与批次冷却配置（防网盘风控限流）**：
+  - 在配置模型与控制台界面新增 **单文件探测间隔 (毫秒)**（`ProbeIntervalMs`）、**批次冷却数量 (个)**（`ProbeBatchSize`）与 **批次冷却时长 (秒)**（`ProbeBatchPauseSeconds`），避免批量探测触发 115 / 网盘限流（#2）。
+- **入库自动探测队列串行化与并发安全修复**：
+  - 将 `ItemAdded` 事件的后台自动探测重构为去重串行队列，并与手动预探测共享限流闸门，杜绝批量导入剧集时的并发探测风暴。
+  - 修复 `Stopping` 状态下重入启动预探测的竞态隐患，支持停止时立即中断间隔/冷却等待；新增 `Probe/Start` 接口 `mode` 参数校验与原子状态快照。
+- **修复核心拦截日志级别与前端异常反馈**：
+  - `MediaSourceInterceptor` 初始化及 `.strm` 起播探测拦截（跳过或首次放行 `ffprobe`）日志调整为 `Information` 级别，确保在 Jellyfin 默认日志中可见（#3）。
+  - 完善控制台配置页 JS 请求 `.catch` 异常处理与错误提示。
+
+---
+
 ## [3.0.0] - 2026-08-27
 
 ### 🚀 Major Architectural Rewrite & Features (重大重构与全新特性)

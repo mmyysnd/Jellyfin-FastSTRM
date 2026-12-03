@@ -1,0 +1,20 @@
+[
+  {
+    "guid": "a1b2c3d4-5678-9abc-def0-123456789abc",
+    "name": "FastSTRM",
+    "description": "消除 .strm 文件播放时的 ffprobe 延迟，实现秒开起播",
+    "overview": "STRM 秒开插件",
+    "owner": "mmyysnd",
+    "category": "General",
+    "versions": [
+      {
+        "version": "3.0.0.0",
+        "changelog": "feat: release v3.0.0 with IMediaSourceManager decorator, background probe service, and web dashboard",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/mmyysnd/Jellyfin-FastSTRM/releases/download/v3.0.0/FastSTRM.zip",
+        "checksum": "539103e3e3c63386afd8e5b3fff2855e",
+        "timestamp": "2026-08-27T15:51:45Z"
+      }
+    ]
+  }
+]
