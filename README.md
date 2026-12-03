@@ -5,6 +5,10 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/mmyysnd/Jellyfin-FastSTRM/releases"><img src="https://img.shields.io/github/v/release/mmyysnd/Jellyfin-FastSTRM?color=blue&label=Release" alt="Latest Release"></a>
   <a href="https://jellyfin.org/"><img src="https://img.shields.io/badge/Jellyfin-10.11%20%7C%2012.x-purple.svg" alt="Jellyfin Version"></a>
   <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-9.0-blueviolet.svg" alt=".NET 9.0"></a>
@@ -151,9 +155,10 @@ FastSTRM 提供了标准 RESTful API（需管理员权限 Token 或已登录会�
 
 ## 🌐 English Overview
 
-**FastSTRM** is a high-performance Jellyfin plugin designed to eliminate playback start delay for `.strm` files (such as AList, WebDAV, CloudDrive, or remote cloud storage streams).
+**FastSTRM** is a Jellyfin plugin designed to eliminate playback start delay for `.strm` files (such as AList, OpenList, WebDAV, CloudDrive, or remote cloud storage streams).
 
-- **Zero-Delay Playback**: Intercepts `IMediaSourceManager` to skip remote `ffprobe` network calls when stream info is already available.
-- **Background Prober**: Full/incremental batch probing and automatic background probing on newly added `.strm` media.
-- **Dashboard UI**: Clean Web management panel in the Jellyfin Dashboard.
+- **Zero-Delay Playback**: Intercepts `IMediaSourceManager` to skip remote `ffprobe` calls when stream info is already available.
+- **Serialized Background Prober**: Supports full/incremental batch probing, queued auto-probing on newly added `.strm` media, and configurable per-item/batch rate-limiting.
+- **Plugin Repository URL**: `https://raw.githubusercontent.com/mmyysnd/Jellyfin-FastSTRM/main/manifest.json`
 - **Compatibility**: Supports Jellyfin 10.11+ and 12.x (built on .NET 9.0).
+- 📖 **[Full English Documentation](README.en.md)**
