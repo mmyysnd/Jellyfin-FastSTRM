@@ -23,7 +23,7 @@
 
 **FastSTRM** 是一个专为 **Jellyfin** 媒体服务器设计的 `.strm` 文件播放加速插件。
 
-通过在 Jellyfin 底层注入 `IMediaSourceManager` 拦截装饰器，配合**全库预探测**与**入库自动探测**机制，彻底消除播放直链或网盘 STRM 媒体时由 `ffprobe` 远程网络探测引起的漫长等待，实现**毫秒级秒开起播**。
+通过在 Jellyfin 底层注入 `IMediaSourceManager` 拦截装饰器，配合**全库预探测**与**入库自动探测**机制，消除播放直链或网盘 STRM 媒体时由 `ffprobe` 远程网络探测引起的漫长等待，实现**毫秒级秒开起播**。
 
 ### 🎯 适用场景与解决的痛点
 - **AList / OpenList / WebDAV 挂载**：解决 115网盘、阿里云盘、夸克网盘、天翼云、OneDrive 等挂载 STRM 播放转圈问题。
@@ -62,9 +62,9 @@
  ▼ 是 .strm 文件                      ▼ 非 .strm 本地文件
 检查 RunTimeTicks 流时长               100% 透传原生管线
  │
- ├──▶ 已有流信息 (RunTimeTicks > 0) ──▶ allowMediaProbe = false ──▶ 🚀 毫秒级秒开
+ ├──▶ 已有流信息 (RunTimeTicks > 0) ──▶ allowMediaProbe = false ──▶ 毫秒级秒开
  │
- └──▶ 缺少流信息 (首次播放)         ──▶ allowMediaProbe = true  ──▶ 📡 走原生探测并入库
+ └──▶ 缺少流信息 (首次播放)         ──▶ allowMediaProbe = true  ──▶ 走原生探测并入库
 ```
 
 ---
@@ -86,8 +86,8 @@
 
 ### 方式二：手动下载 Release 安装
 
-1. 前往 [Releases 页面](https://github.com/mmyysnd/Jellyfin-FastSTRM/releases) 下载最新的 `FastSTRM.zip`（推荐，内含 `FastSTRM.dll` 与 `meta.json`）或 `FastSTRM.dll`。
-2. 在 Jellyfin 插件目录中新建 `FastSTRM` 文件夹，并将解压后的文件（至少包含 `FastSTRM.dll` 和 `meta.json`）放入其中：
+1. 前往 [Releases 页面](https://github.com/mmyysnd/Jellyfin-FastSTRM/releases) 下载最新的 `FastSTRM.zip`（内含 `FastSTRM.dll` 与 `meta.json`）或 `FastSTRM.dll`。
+2. 在 Jellyfin 插件目录中新建 `FastSTRM` 文件夹，并将解压后的文件（包含 `FastSTRM.dll` 和 `meta.json`）放入其中：
 
 | 运行环境 | 常见插件路径 (Plugin Path) |
 | :--- | :--- |
@@ -129,7 +129,7 @@ dotnet build -c Release
    - `已有流信息`：已完成探测、支持毫秒级秒开的视频数。
    - `缺少流信息`：尚未获取流信息的视频数。
 2. **执行预探测**：
-   - **增量探测**（推荐）：仅探测“缺少流信息”的视频，速度极快。
+   - **增量探测**：仅探测“缺少流信息”的视频，速度极快。
    - **全量探测**：扫描全库所有 STRM 视频并刷新流信息。
    - 点击 **启动预探测** 后可实时查看进度百分比与当前处理文件名，可随时点击 **停止**。
 3. **Strm 入库自动探测**：
