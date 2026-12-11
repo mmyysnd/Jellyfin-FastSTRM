@@ -57,7 +57,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (!allowMediaProbe || item?.Path == null || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
+        if (!allowMediaProbe || item is null || !IsStrmItem(item))
         {
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
@@ -115,8 +115,12 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         return mediaSourceManager.GetMediaStreams(item.Id)?.Any(s => s.Type == expectedStreamType) == true;
     }
 
+    internal static bool IsStrmItem(BaseItem item)
+        => item.Path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true;
+
     internal static bool HasChangedStrmTarget(BaseItem item)
         => item.IsShortcut
+           && IsStrmItem(item)
            && TryReadStrmTarget(item.Path, out var diskTarget)
            && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal);
 
@@ -125,11 +129,6 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         target = null;
         try
         {
-            if (!File.Exists(path))
-            {
-                return false;
-            }
-
             foreach (var rawLine in File.ReadLines(path))
             {
                 var line = rawLine
@@ -144,8 +143,11 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
                     return true;
                 }
             }
+
+            // A readable file with no target is different from a temporarily unreadable file.
+            return true;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Ignore local read errors and fall back to cached state.
         }

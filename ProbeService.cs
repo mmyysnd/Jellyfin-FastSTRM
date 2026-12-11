@@ -1,9 +1,6 @@
 using System;
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -14,7 +11,6 @@ using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
-using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
@@ -34,13 +30,15 @@ public sealed class ProbeService : IHostedService, IDisposable
     private static readonly TimeSpan DefaultAutoProbeDebounce = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultPlaybackWaitInterval = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ProbeUnwindGracePeriod = TimeSpan.FromSeconds(5);
+    private static readonly PropertyInfo? IncludeOwnedItemsProperty = typeof(InternalItemsQuery).GetProperty("IncludeOwnedItems");
+    private static readonly PropertyInfo PrimaryVersionIdProperty = typeof(Video).GetProperty(nameof(Video.PrimaryVersionId))!;
 
     private readonly ILibraryManager _libraryManager;
     private readonly IFileSystem? _fileSystem;
     private readonly IDirectoryService? _fallbackDirectoryService;
     private readonly IProviderManager? _providerManager;
     private readonly ISessionManager? _sessionManager;
-    private readonly IMediaEncoder? _mediaEncoder;
+    private readonly StrmTargetChangeProvider? _targetChangeProvider;
     private readonly ILogger<ProbeService> _logger;
     private readonly Func<PluginConfiguration?> _configProvider;
     private readonly Func<BaseItem, CancellationToken, Task>? _probeExecutor;
@@ -82,9 +80,9 @@ public sealed class ProbeService : IHostedService, IDisposable
         IFileSystem fileSystem,
         IProviderManager providerManager,
         ISessionManager sessionManager,
-        IMediaEncoder mediaEncoder,
+        StrmTargetChangeProvider targetChangeProvider,
         ILogger<ProbeService> logger)
-        : this(libraryManager, null, logger, () => Plugin.Instance?.Configuration, null, fileSystem, providerManager, sessionManager, mediaEncoder)
+        : this(libraryManager, null, logger, () => Plugin.Instance?.Configuration, null, fileSystem, providerManager, sessionManager, targetChangeProvider)
     {
     }
 
@@ -97,7 +95,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         IFileSystem? fileSystem = null,
         IProviderManager? providerManager = null,
         ISessionManager? sessionManager = null,
-        IMediaEncoder? mediaEncoder = null,
+        StrmTargetChangeProvider? targetChangeProvider = null,
         TimeSpan? probeTimeout = null,
         TimeSpan? autoProbeDebounceDelay = null,
         TimeSpan? playbackWaitInterval = null)
@@ -107,7 +105,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         _fileSystem = fileSystem;
         _providerManager = providerManager;
         _sessionManager = sessionManager;
-        _mediaEncoder = mediaEncoder;
+        _targetChangeProvider = targetChangeProvider;
         _logger = logger;
         _configProvider = configProvider;
         _probeExecutor = probeExecutor;
@@ -177,7 +175,7 @@ public sealed class ProbeService : IHostedService, IDisposable
             || item.Id == Guid.Empty
             || item.MediaType != MediaType.Video
             || item.IsVirtualItem
-            || !IsStrmItem(item)
+            || !MediaSourceInterceptor.IsStrmItem(item)
             || HasStreamInfo(item))
         {
             return;
@@ -314,7 +312,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                             }
 
                             var item = _libraryManager.GetItemById(itemId);
-                            if (item is null || item.IsVirtualItem || !IsStrmItem(item) || HasStreamInfo(item))
+                            if (item is null || item.IsVirtualItem || !MediaSourceInterceptor.IsStrmItem(item) || HasStreamInfo(item))
                             {
                                 return null;
                             }
@@ -382,7 +380,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                         () =>
                         {
                             var item = _libraryManager.GetItemById(itemId);
-                            if (item is null || item.IsVirtualItem || !IsStrmItem(item))
+                            if (item is null || item.IsVirtualItem || !MediaSourceInterceptor.IsStrmItem(item))
                             {
                                 return null;
                             }
@@ -528,7 +526,7 @@ public sealed class ProbeService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// Probes a single item with timeout protection and guaranteed ffprobe process cleanup.
+    /// Probes a single item with timeout protection and cleanup of its ffprobe process.
     /// Prefers invoking Jellyfin's built-in ProbeProvider directly to bypass remote metadata
     /// fetchers (TMDb/TVDb/OMDb), falling back to RefreshMetadata if unavailable.
     /// </summary>
@@ -549,10 +547,6 @@ public sealed class ProbeService : IHostedService, IDisposable
             return;
         }
 
-        // Jellyfin 10.11 / 12.0-12.4 MediaEncoder.GetMediaInfoInternal runs CopyToAsync outside
-        // try/catch and ProcessWrapper.Dispose() does not kill ffprobe. Kill the matching process
-        // BEFORE cancelling probeCts so its HTTP socket closes immediately.
-        var killed = _probeExecutor is null ? TryKillProbeProcesses(item) : 0;
         probeCts.Cancel();
 
         var itemName = item.Name ?? item.Path ?? string.Empty;
@@ -569,7 +563,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
         {
-            _logger.LogDebug(ex, "FastSTRM: Probe for {Name} exited after timeout kill", itemName);
+            _logger.LogDebug(ex, "FastSTRM: Probe for {Name} exited after cancellation", itemName);
         }
         catch (Exception)
         {
@@ -578,15 +572,14 @@ public sealed class ProbeService : IHostedService, IDisposable
 
         if (ct.IsCancellationRequested)
         {
-            _logger.LogInformation("FastSTRM: Cancelled probe for {Name} (killed {KilledCount} ffprobe process(es))", itemName, killed);
+            _logger.LogInformation("FastSTRM: Cancelled probe for {Name}", itemName);
             throw new OperationCanceledException(ct);
         }
 
         _logger.LogWarning(
-            "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s (killed {KilledCount} ffprobe process(es)), skipping",
+            "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s, skipping",
             itemName,
-            _probeTimeout.TotalSeconds,
-            killed);
+            _probeTimeout.TotalSeconds);
     }
 
     private async Task RunProbeCoreAsync(BaseItem item, CancellationToken ct)
@@ -596,6 +589,9 @@ public sealed class ProbeService : IHostedService, IDisposable
             await _probeExecutor(item, ct).ConfigureAwait(false);
             return;
         }
+
+        // This value flows through the native provider only for this background job.
+        ProbeMediaEncoder.BackgroundProbeToken.Value = ct;
 
         var directoryService = _fileSystem is not null
             ? new DirectoryService(_fileSystem)
@@ -618,103 +614,6 @@ public sealed class ProbeService : IHostedService, IDisposable
         await item.RefreshMetadata(refreshOptions, ct).ConfigureAwait(false);
     }
 
-    private int TryKillProbeProcesses(BaseItem item)
-    {
-        if (_mediaEncoder is null)
-        {
-            return 0;
-        }
-
-        var encoderType = _mediaEncoder.GetType();
-        if (FindPrivateField(encoderType, "_runningProcesses")?.GetValue(_mediaEncoder) is not IList runningList)
-        {
-            return 0;
-        }
-
-        var lockObj = FindPrivateField(encoderType, "_runningProcessesLock")?.GetValue(_mediaEncoder);
-        object?[] wrappers;
-        if (lockObj is Lock typedLock)
-        {
-            using (typedLock.EnterScope())
-            {
-                wrappers = CopyList(runningList);
-            }
-        }
-        else if (lockObj is not null)
-        {
-            lock (lockObj)
-            {
-                wrappers = CopyList(runningList);
-            }
-        }
-        else
-        {
-            wrappers = CopyList(runningList);
-        }
-
-        var targetPath = !string.IsNullOrEmpty(item.ShortcutPath) ? item.ShortcutPath : item.Path;
-        if (string.IsNullOrEmpty(targetPath))
-        {
-            return 0;
-        }
-
-        var probePath = _mediaEncoder.ProbePath;
-        var killed = 0;
-
-        foreach (var wrapper in wrappers)
-        {
-            if (wrapper is null)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (wrapper.GetType().GetProperty("Process", BindingFlags.Instance | BindingFlags.Public)?.GetValue(wrapper)
-                    is not Process process || process.HasExited)
-                {
-                    continue;
-                }
-
-                var fileName = process.StartInfo.FileName ?? string.Empty;
-                var isFfprobe = string.Equals(fileName, probePath, StringComparison.OrdinalIgnoreCase)
-                    || fileName.Contains("ffprobe", StringComparison.OrdinalIgnoreCase);
-
-                if (isFfprobe && (process.StartInfo.Arguments?.Contains(targetPath, StringComparison.Ordinal) ?? false))
-                {
-                    process.Kill(entireProcessTree: true);
-                    killed++;
-                }
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or Win32Exception)
-            {
-                // Process already exited or handle was closed.
-            }
-        }
-
-        return killed;
-
-        static object?[] CopyList(IList source)
-        {
-            var copy = new object?[source.Count];
-            source.CopyTo(copy, 0);
-            return copy;
-        }
-
-        static FieldInfo? FindPrivateField(Type? type, string name)
-        {
-            for (var current = type; current is not null; current = current.BaseType)
-            {
-                if (current.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) is { } field)
-                {
-                    return field;
-                }
-            }
-
-            return null;
-        }
-    }
-
     private async Task<bool> TryDirectProbeAsync(
         BaseItem item,
         MetadataRefreshOptions options,
@@ -730,6 +629,11 @@ public sealed class ProbeService : IHostedService, IDisposable
         if (provider is null)
         {
             return false;
+        }
+
+        if (_targetChangeProvider?.Invalidate(video, ct) > ItemUpdateType.None)
+        {
+            await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false);
         }
 
         var updateType = await provider.FetchAsync(video, options, ct).ConfigureAwait(false);
@@ -825,19 +729,22 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     private List<BaseItem> GetStrmItems()
     {
-        return _libraryManager
-            .GetItemList(new InternalItemsQuery
-            {
-                MediaTypes = new[] { MediaType.Video },
-                Recursive = true
-            })
-            .Where(i => !i.IsVirtualItem && IsStrmItem(i))
+        var query = new InternalItemsQuery
+        {
+            MediaTypes = new[] { MediaType.Video },
+            Recursive = true
+        };
+
+        // In Jellyfin 12.4, IncludeAlternateVersions still hides local versions with an OwnerId.
+        IncludeOwnedItemsProperty?.SetValue(query, true);
+
+        return _libraryManager.GetItemList(query)
+            .Where(i => !i.IsVirtualItem && MediaSourceInterceptor.IsStrmItem(i))
+            .Where(i => IncludeOwnedItemsProperty is null || i.OwnerId == Guid.Empty || i.ExtraType.HasValue
+                || (i is Video && PrimaryVersionIdProperty.GetValue(i) is Guid primaryId && primaryId != Guid.Empty))
+            .DistinctBy(i => i.Id)
             .ToList();
     }
-
-    private static bool IsStrmItem(BaseItem item)
-        => item.Path is not null
-           && item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase);
 
     private static bool HasStreamInfo(BaseItem item)
         => BaseItem.MediaSourceManager is { } mediaSourceManager

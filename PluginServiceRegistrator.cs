@@ -1,6 +1,8 @@
+using System;
 using System.Linq;
 using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -19,45 +21,39 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
         // Register ProbeService as singleton + hosted service for ItemAdded event lifecycle
+        serviceCollection.AddSingleton<StrmTargetChangeProvider>();
         serviceCollection.AddSingleton<ProbeService>();
         serviceCollection.AddSingleton<IHostedService>(sp => sp.GetRequiredService<ProbeService>());
 
-        // Decorate IMediaSourceManager with our interceptor (LastOrDefault matches DI last-wins resolution)
-        var descriptor = serviceCollection.LastOrDefault(d => d.ServiceType == typeof(IMediaSourceManager));
+        Decorate<IMediaSourceManager>(serviceCollection, (sp, inner, ownsInner) => new MediaSourceInterceptor(
+            inner, sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(), ownsInner));
+        Decorate<IMediaEncoder>(serviceCollection, (sp, inner, ownsInner) => new ProbeMediaEncoder(
+            inner, sp.GetRequiredService<ILogger<ProbeMediaEncoder>>(), ownsInner));
+    }
+
+    private static void Decorate<T>(IServiceCollection services, Func<IServiceProvider, T, bool, T> createDecorator)
+        where T : class
+    {
+        // Last registration wins in Jellyfin's DI container.
+        var descriptor = services.LastOrDefault(d => d.ServiceType == typeof(T));
         if (descriptor is null)
         {
             return;
         }
 
-        serviceCollection.Remove(descriptor);
-        serviceCollection.Add(new ServiceDescriptor(
-            typeof(IMediaSourceManager),
+        services.Remove(descriptor);
+        services.Add(new ServiceDescriptor(
+            typeof(T),
             sp =>
             {
-                // Resolve the original implementation regardless of registration style
-                IMediaSourceManager inner;
-                bool ownsInner;
-                if (descriptor.ImplementationInstance is not null)
+                if (descriptor.ImplementationInstance is T instance)
                 {
-                    inner = (IMediaSourceManager)descriptor.ImplementationInstance;
-                    ownsInner = false;
-                }
-                else if (descriptor.ImplementationFactory is not null)
-                {
-                    inner = (IMediaSourceManager)descriptor.ImplementationFactory(sp);
-                    ownsInner = true;
-                }
-                else
-                {
-                    inner = (IMediaSourceManager)ActivatorUtilities.CreateInstance(
-                        sp, descriptor.ImplementationType!);
-                    ownsInner = true;
+                    return createDecorator(sp, instance, false);
                 }
 
-                return new MediaSourceInterceptor(
-                    inner,
-                    sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(),
-                    ownsInner);
+                var inner = descriptor.ImplementationFactory?.Invoke(sp)
+                    ?? ActivatorUtilities.CreateInstance(sp, descriptor.ImplementationType!);
+                return createDecorator(sp, (T)inner, true);
             },
             descriptor.Lifetime));
     }
