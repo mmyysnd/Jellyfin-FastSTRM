@@ -1,7 +1,11 @@
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -10,6 +14,7 @@ using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Entities;
@@ -28,12 +33,14 @@ public sealed class ProbeService : IHostedService, IDisposable
     private static readonly TimeSpan DefaultProbeTimeout = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan DefaultAutoProbeDebounce = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultPlaybackWaitInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan ProbeUnwindGracePeriod = TimeSpan.FromSeconds(5);
 
     private readonly ILibraryManager _libraryManager;
     private readonly IFileSystem? _fileSystem;
     private readonly IDirectoryService? _fallbackDirectoryService;
     private readonly IProviderManager? _providerManager;
     private readonly ISessionManager? _sessionManager;
+    private readonly IMediaEncoder? _mediaEncoder;
     private readonly ILogger<ProbeService> _logger;
     private readonly Func<PluginConfiguration?> _configProvider;
     private readonly Func<BaseItem, CancellationToken, Task>? _probeExecutor;
@@ -75,8 +82,9 @@ public sealed class ProbeService : IHostedService, IDisposable
         IFileSystem fileSystem,
         IProviderManager providerManager,
         ISessionManager sessionManager,
+        IMediaEncoder mediaEncoder,
         ILogger<ProbeService> logger)
-        : this(libraryManager, null, logger, () => Plugin.Instance?.Configuration, null, fileSystem, providerManager, sessionManager)
+        : this(libraryManager, null, logger, () => Plugin.Instance?.Configuration, null, fileSystem, providerManager, sessionManager, mediaEncoder)
     {
     }
 
@@ -89,6 +97,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         IFileSystem? fileSystem = null,
         IProviderManager? providerManager = null,
         ISessionManager? sessionManager = null,
+        IMediaEncoder? mediaEncoder = null,
         TimeSpan? probeTimeout = null,
         TimeSpan? autoProbeDebounceDelay = null,
         TimeSpan? playbackWaitInterval = null)
@@ -98,6 +107,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         _fileSystem = fileSystem;
         _providerManager = providerManager;
         _sessionManager = sessionManager;
+        _mediaEncoder = mediaEncoder;
         _logger = logger;
         _configProvider = configProvider;
         _probeExecutor = probeExecutor;
@@ -520,53 +530,189 @@ public sealed class ProbeService : IHostedService, IDisposable
     }
 
     /// <summary>
-    /// Probes a single item with timeout protection.
+    /// Probes a single item with timeout protection and guaranteed ffprobe process cleanup.
     /// Prefers invoking Jellyfin's built-in ProbeProvider directly to bypass remote metadata
     /// fetchers (TMDb/TVDb/OMDb), falling back to RefreshMetadata if unavailable.
     /// </summary>
     private async Task ProbeItemAsync(BaseItem item, CancellationToken ct)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        if (_probeTimeout > TimeSpan.Zero)
+        using var probeCts = new CancellationTokenSource();
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var probeTask = RunProbeCoreAsync(item, probeCts.Token);
+
+        var waitDelay = _probeTimeout > TimeSpan.Zero ? _probeTimeout : Timeout.InfiniteTimeSpan;
+        var completed = await Task.WhenAny(probeTask, Task.Delay(waitDelay, waitCts.Token)).ConfigureAwait(false);
+
+        if (completed == probeTask)
         {
-            timeoutCts.CancelAfter(_probeTimeout);
+            waitCts.Cancel();
+            await probeTask.ConfigureAwait(false);
+            return;
         }
 
+        // Jellyfin 10.11 / 12.0-12.4 MediaEncoder.GetMediaInfoInternal runs CopyToAsync outside
+        // try/catch and ProcessWrapper.Dispose() does not kill ffprobe. Kill the matching process
+        // BEFORE cancelling probeCts so its HTTP socket closes immediately.
+        var killed = _probeExecutor is null ? TryKillProbeProcesses(item) : 0;
+        probeCts.Cancel();
+
+        var itemName = item.Name ?? item.Path ?? string.Empty;
         try
         {
-            if (_probeExecutor is not null)
-            {
-                await _probeExecutor(item, timeoutCts.Token).ConfigureAwait(false);
-                return;
-            }
-
-            // Use a fresh DirectoryService per probe so mtime and external subtitles are never stale.
-            var directoryService = _fileSystem is not null
-                ? new DirectoryService(_fileSystem)
-                : _fallbackDirectoryService!;
-
-            var refreshOptions = new MetadataRefreshOptions(directoryService)
-            {
-                EnableRemoteContentProbe = true,
-                MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
-                ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
-                ReplaceAllMetadata = false,
-                ReplaceAllImages = false
-            };
-
-            if (await TryDirectProbeAsync(item, refreshOptions, directoryService, timeoutCts.Token).ConfigureAwait(false))
-            {
-                return;
-            }
-
-            await item.RefreshMetadata(refreshOptions, timeoutCts.Token).ConfigureAwait(false);
+            await probeTask.WaitAsync(ProbeUnwindGracePeriod).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (TimeoutException)
         {
             _logger.LogWarning(
-                "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s, skipping",
-                item.Name ?? item.Path ?? string.Empty,
-                _probeTimeout.TotalSeconds);
+                "FastSTRM: Probe task for {Name} did not unwind within {GraceSeconds:0.#}s after cancellation",
+                itemName,
+                ProbeUnwindGracePeriod.TotalSeconds);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "FastSTRM: Probe for {Name} exited after timeout kill", itemName);
+        }
+        catch (Exception)
+        {
+            // Expected cancellation or post-kill ffprobe failure.
+        }
+
+        if (ct.IsCancellationRequested)
+        {
+            _logger.LogInformation("FastSTRM: Cancelled probe for {Name} (killed {KilledCount} ffprobe process(es))", itemName, killed);
+            throw new OperationCanceledException(ct);
+        }
+
+        _logger.LogWarning(
+            "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s (killed {KilledCount} ffprobe process(es)), skipping",
+            itemName,
+            _probeTimeout.TotalSeconds,
+            killed);
+    }
+
+    private async Task RunProbeCoreAsync(BaseItem item, CancellationToken ct)
+    {
+        if (_probeExecutor is not null)
+        {
+            await _probeExecutor(item, ct).ConfigureAwait(false);
+            return;
+        }
+
+        var directoryService = _fileSystem is not null
+            ? new DirectoryService(_fileSystem)
+            : _fallbackDirectoryService!;
+
+        var refreshOptions = new MetadataRefreshOptions(directoryService)
+        {
+            EnableRemoteContentProbe = true,
+            MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+            ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
+            ReplaceAllMetadata = false,
+            ReplaceAllImages = false
+        };
+
+        if (await TryDirectProbeAsync(item, refreshOptions, directoryService, ct).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        await item.RefreshMetadata(refreshOptions, ct).ConfigureAwait(false);
+    }
+
+    private int TryKillProbeProcesses(BaseItem item)
+    {
+        if (_mediaEncoder is null)
+        {
+            return 0;
+        }
+
+        var encoderType = _mediaEncoder.GetType();
+        if (FindPrivateField(encoderType, "_runningProcesses")?.GetValue(_mediaEncoder) is not IList runningList)
+        {
+            return 0;
+        }
+
+        var lockObj = FindPrivateField(encoderType, "_runningProcessesLock")?.GetValue(_mediaEncoder);
+        object?[] wrappers;
+        if (lockObj is Lock typedLock)
+        {
+            using (typedLock.EnterScope())
+            {
+                wrappers = CopyList(runningList);
+            }
+        }
+        else if (lockObj is not null)
+        {
+            lock (lockObj)
+            {
+                wrappers = CopyList(runningList);
+            }
+        }
+        else
+        {
+            wrappers = CopyList(runningList);
+        }
+
+        var targetPath = !string.IsNullOrEmpty(item.ShortcutPath) ? item.ShortcutPath : item.Path;
+        if (string.IsNullOrEmpty(targetPath))
+        {
+            return 0;
+        }
+
+        var probePath = _mediaEncoder.ProbePath;
+        var killed = 0;
+
+        foreach (var wrapper in wrappers)
+        {
+            if (wrapper is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (wrapper.GetType().GetProperty("Process", BindingFlags.Instance | BindingFlags.Public)?.GetValue(wrapper)
+                    is not Process process || process.HasExited)
+                {
+                    continue;
+                }
+
+                var fileName = process.StartInfo.FileName ?? string.Empty;
+                var isFfprobe = string.Equals(fileName, probePath, StringComparison.OrdinalIgnoreCase)
+                    || fileName.Contains("ffprobe", StringComparison.OrdinalIgnoreCase);
+
+                if (isFfprobe && (process.StartInfo.Arguments?.Contains(targetPath, StringComparison.Ordinal) ?? false))
+                {
+                    process.Kill(entireProcessTree: true);
+                    killed++;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or Win32Exception)
+            {
+                // Process already exited or handle was closed.
+            }
+        }
+
+        return killed;
+
+        static object?[] CopyList(IList source)
+        {
+            var copy = new object?[source.Count];
+            source.CopyTo(copy, 0);
+            return copy;
+        }
+
+        static FieldInfo? FindPrivateField(Type? type, string name)
+        {
+            for (var current = type; current is not null; current = current.BaseType)
+            {
+                if (current.GetField(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) is { } field)
+                {
+                    return field;
+                }
+            }
+
+            return null;
         }
     }
 
@@ -588,6 +734,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
 
         var updateType = await provider.FetchAsync(video, options, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
         if (updateType > ItemUpdateType.None)
         {
             if (video.IsFileProtocol && !string.IsNullOrEmpty(video.Path))
