@@ -196,12 +196,13 @@ public sealed class ProbeService : IHostedService, IDisposable
     // ── Public API ──
 
     /// <summary>
-    /// Returns a summary of .strm items in the library.
+    /// Returns a summary of .strm items in the library using in-memory fields
+    /// to avoid N+1 database queries and full-library disk I/O on large libraries.
     /// </summary>
     public (int Total, int Probed, int Unprobed) GetSummary()
     {
         var items = GetStrmItems();
-        int probed = items.Count(HasStreamInfo);
+        int probed = items.Count(HasFastStreamInfo);
         return (items.Count, probed, items.Count - probed);
     }
 
@@ -302,6 +303,8 @@ public sealed class ProbeService : IHostedService, IDisposable
                     {
                         continue;
                     }
+
+                    EnqueueSiblingStrmVersions(itemId);
 
                     await ExecuteSerializedProbeAsync(
                         () =>
@@ -636,8 +639,30 @@ public sealed class ProbeService : IHostedService, IDisposable
             await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false);
         }
 
+        string? targetBefore = null;
+        var hadTargetBefore = video.IsShortcut
+            && MediaSourceInterceptor.TryReadStrmTarget(video.Path, out targetBefore);
+
         var updateType = await provider.FetchAsync(video, options, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
+
+        // Guard against the .strm target changing mid-probe so stale stream info never overwrites the new target.
+        if (video.IsShortcut
+            && MediaSourceInterceptor.TryReadStrmTarget(video.Path, out var targetAfter)
+            && (!hadTargetBefore || !string.Equals(targetBefore, targetAfter, StringComparison.Ordinal)))
+        {
+            _logger.LogInformation(
+                "FastSTRM: .strm target changed during probe for {Name}, discarding stale probe result",
+                video.Name);
+
+            if (_targetChangeProvider?.Invalidate(video, ct) > ItemUpdateType.None)
+            {
+                await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false);
+            }
+
+            return true;
+        }
+
         if (updateType > ItemUpdateType.None)
         {
             if (video.IsFileProtocol && !string.IsNullOrEmpty(video.Path))
@@ -746,10 +771,58 @@ public sealed class ProbeService : IHostedService, IDisposable
             .ToList();
     }
 
+    private void EnqueueSiblingStrmVersions(Guid itemId)
+    {
+        if (BaseItem.MediaSourceManager is null)
+        {
+            return;
+        }
+
+        var item = _libraryManager.GetItemById(itemId);
+        if (item is not Video)
+        {
+            return;
+        }
+
+        var sources = BaseItem.MediaSourceManager.GetStaticMediaSources(item, false);
+        if (sources is null || sources.Count <= 1)
+        {
+            return;
+        }
+
+        foreach (var source in sources)
+        {
+            if (!Guid.TryParse(source.Id, out var altId) || altId == itemId)
+            {
+                continue;
+            }
+
+            var alt = _libraryManager.GetItemById(altId);
+            if (alt is null
+                || alt.MediaType != MediaType.Video
+                || alt.IsVirtualItem
+                || !MediaSourceInterceptor.IsStrmItem(alt)
+                || HasStreamInfo(alt))
+            {
+                continue;
+            }
+
+            if (_queuedAutoProbeIds.TryAdd(altId, 0) && !_autoProbeQueue.Writer.TryWrite(altId))
+            {
+                _queuedAutoProbeIds.TryRemove(altId, out _);
+            }
+        }
+    }
+
+    private static bool HasFastStreamInfo(BaseItem item)
+        => item.RunTimeTicks is > 0
+           && (!item.IsShortcut || !string.IsNullOrEmpty(item.ShortcutPath))
+           && item.Width > 0;
+
     private static bool HasStreamInfo(BaseItem item)
         => BaseItem.MediaSourceManager is { } mediaSourceManager
            && MediaSourceInterceptor.HasUsableStreamInfo(item, mediaSourceManager)
-           && !MediaSourceInterceptor.HasChangedStrmTarget(item);
+           && !MediaSourceInterceptor.HasChangedStrmTarget(item, skipIfUnmodified: true);
 
     public void Dispose()
     {

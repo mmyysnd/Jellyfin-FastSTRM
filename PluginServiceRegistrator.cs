@@ -4,6 +4,7 @@ using MediaBrowser.Controller;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Plugins;
+using MediaBrowser.Model.IO;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -26,7 +27,11 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<IHostedService>(sp => sp.GetRequiredService<ProbeService>());
 
         Decorate<IMediaSourceManager>(serviceCollection, (sp, inner, ownsInner) => new MediaSourceInterceptor(
-            inner, sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(), ownsInner));
+            inner,
+            sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(),
+            ownsInner,
+            sp.GetRequiredService<ILibraryManager>(),
+            sp.GetRequiredService<IFileSystem>()));
         Decorate<IMediaEncoder>(serviceCollection, (sp, inner, ownsInner) => new ProbeMediaEncoder(
             inner, sp.GetRequiredService<ILogger<ProbeMediaEncoder>>(), ownsInner));
     }

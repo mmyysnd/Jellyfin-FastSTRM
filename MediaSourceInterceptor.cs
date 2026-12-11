@@ -12,8 +12,10 @@ using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.LiveTv;
 using MediaBrowser.Controller.Persistence;
+using MediaBrowser.Controller.Providers;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.IO;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.Extensions.Logging;
 
@@ -29,16 +31,22 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     private readonly IMediaSourceManager _inner;
     private readonly ILogger<MediaSourceInterceptor> _logger;
     private readonly bool _ownsInner;
+    private readonly ILibraryManager _libraryManager;
+    private readonly IFileSystem _fileSystem;
     private bool _disposed;
 
     public MediaSourceInterceptor(
         IMediaSourceManager inner,
         ILogger<MediaSourceInterceptor> logger,
-        bool ownsInner = true)
+        bool ownsInner = true,
+        ILibraryManager libraryManager = null,
+        IFileSystem fileSystem = null)
     {
         _inner = inner;
         _logger = logger;
         _ownsInner = ownsInner;
+        _libraryManager = libraryManager;
+        _fileSystem = fileSystem;
         _logger.LogInformation(
             "FastSTRM: MediaSourceInterceptor initialized (wrapping {InnerType}).",
             inner.GetType().Name);
@@ -46,7 +54,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
     /// <summary>
     /// Core interception point — three-way routing for .strm playback:
-    /// 1. Non-.strm or allowMediaProbe == false → passthrough
+    /// 1. Non-.strm or allowMediaProbe == false → passthrough (still refreshes changed alternate .strm versions)
     /// 2. .strm with valid stream info and unchanged target URL → allowMediaProbe = false (skip ffprobe)
     /// 3. .strm missing stream info/ShortcutPath or changed on disk → allowMediaProbe = true (let official probe run)
     /// </summary>
@@ -57,7 +65,20 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (!allowMediaProbe || item is null || !IsStrmItem(item))
+        if (!allowMediaProbe || item is null)
+        {
+            return await _inner.GetPlaybackMediaSources(
+                item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (item is Video)
+        {
+            await RefreshChangedAlternateStrmVersionsAsync(item, user, enablePathSubstitution, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (!IsStrmItem(item))
         {
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
@@ -81,6 +102,55 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         return await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private async Task RefreshChangedAlternateStrmVersionsAsync(
+        BaseItem primaryItem,
+        User user,
+        bool enablePathSubstitution,
+        CancellationToken cancellationToken)
+    {
+        if (_libraryManager is null || _fileSystem is null)
+        {
+            return;
+        }
+
+        var sources = _inner.GetStaticMediaSources(primaryItem, enablePathSubstitution, user);
+        if (sources is null || sources.Count <= 1)
+        {
+            return;
+        }
+
+        foreach (var source in sources)
+        {
+            if (source.Type == MediaSourceType.Placeholder
+                || !Guid.TryParse(source.Id, out var altId)
+                || altId == primaryItem.Id)
+            {
+                continue;
+            }
+
+            var alt = _libraryManager.GetItemById(altId);
+            if (alt is null || !IsStrmItem(alt) || !HasChangedStrmTarget(alt))
+            {
+                continue;
+            }
+
+            _logger.LogInformation(
+                "FastSTRM: Detected .strm content change for alternate version {Name}, refreshing before playback",
+                alt.Name);
+
+            await alt.RefreshMetadata(
+                new MetadataRefreshOptions(new DirectoryService(_fileSystem))
+                {
+                    EnableRemoteContentProbe = true,
+                    MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+                    ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
+                    ReplaceAllMetadata = false,
+                    ReplaceAllImages = false
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private bool CanSkipProbe(BaseItem item)
@@ -118,13 +188,35 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     internal static bool IsStrmItem(BaseItem item)
         => item.Path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true;
 
-    internal static bool HasChangedStrmTarget(BaseItem item)
-        => item.IsShortcut
-           && IsStrmItem(item)
-           && TryReadStrmTarget(item.Path, out var diskTarget)
-           && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal);
+    internal static bool HasChangedStrmTarget(BaseItem item, bool skipIfUnmodified = false)
+    {
+        if (!item.IsShortcut || !IsStrmItem(item))
+        {
+            return false;
+        }
 
-    private static bool TryReadStrmTarget(string path, out string target)
+        if (skipIfUnmodified && item.DateModified != DateTime.MinValue)
+        {
+            try
+            {
+                var lastWriteUtc = File.GetLastWriteTimeUtc(item.Path);
+                if (lastWriteUtc != DateTime.MinValue
+                    && Math.Abs((lastWriteUtc - item.DateModified).TotalSeconds) < 1)
+                {
+                    return false;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        return TryReadStrmTarget(item.Path, out var diskTarget)
+               && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal);
+    }
+
+    internal static bool TryReadStrmTarget(string path, out string target)
     {
         target = null;
         try
