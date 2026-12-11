@@ -17,6 +17,8 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
 
     steps:
       - name: Checkout Code
@@ -30,7 +32,15 @@ jobs:
           dotnet-version: '9.0.x'
 
       - name: Build Release DLL
-        run: dotnet build -c Release
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+              git checkout --detach "refs/tags/$RELEASE_TAG"
+            else
+              echo "RELEASE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+            fi
+          fi
+          dotnet build -c Release
 
       - name: Prepare Release Assets
         run: |
@@ -46,27 +56,22 @@ jobs:
           echo "ZIP_MD5=${ZIP_MD5}" >> "$GITHUB_ENV"
 
       - name: Extract Release Notes
-        id: notes
         run: |
-          VERSION="${{ github.event.inputs.tag_name || github.ref_name }}"
-          CLEAN_VER="${VERSION#v}"
-          echo "RELEASE_TAG=${VERSION}" >> "$GITHUB_ENV"
+          CLEAN_VER="${RELEASE_TAG#v}"
           echo "CLEAN_VER=${CLEAN_VER}" >> "$GITHUB_ENV"
 
-          if grep -q "## \[$CLEAN_VER\]" CHANGELOG.md; then
-            awk -v ver="## [$CLEAN_VER]" '
-              index($0, ver) == 1 { flag=1; next }
-              flag && /^## \[/ { flag=0 }
-              flag { print }
-            ' CHANGELOG.md > RELEASE_NOTES.md
-          else
-            cp CHANGELOG.md RELEASE_NOTES.md
-          fi
+          awk -v heading="## [$CLEAN_VER]" '
+            index($0, heading) == 1 { found = active = 1; next }
+            /^## \[/ { active = 0 }
+            active { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > RELEASE_NOTES.md || cp CHANGELOG.md RELEASE_NOTES.md
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ env.RELEASE_COMMIT }}
           name: Jellyfin-FastSTRM ${{ env.RELEASE_TAG }}
           body_path: RELEASE_NOTES.md
           draft: false

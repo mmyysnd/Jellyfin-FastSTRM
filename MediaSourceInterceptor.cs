@@ -53,10 +53,8 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     }
 
     /// <summary>
-    /// Core interception point — three-way routing for .strm playback:
-    /// 1. Non-.strm or allowMediaProbe == false → passthrough (still refreshes changed alternate .strm versions)
-    /// 2. .strm with valid stream info and unchanged target URL → allowMediaProbe = false (skip ffprobe)
-    /// 3. .strm missing stream info/ShortcutPath or changed on disk → allowMediaProbe = true (let official probe run)
+    /// When probing is allowed, refreshes changed alternate .strm versions and skips
+    /// the native probe for a primary .strm with usable streams and no detected target change.
     /// </summary>
     public async Task<IReadOnlyList<MediaSourceInfo>> GetPlaybackMediaSources(
         BaseItem item,
@@ -65,20 +63,13 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (!allowMediaProbe || item is null)
+        if (allowMediaProbe && item is Video video)
         {
-            return await _inner.GetPlaybackMediaSources(
-                item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
+            await RefreshChangedAlternateStrmVersionsAsync(video, user, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        if (item is Video)
-        {
-            await RefreshChangedAlternateStrmVersionsAsync(item, user, enablePathSubstitution, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        if (IsStrmItem(item))
+        if (allowMediaProbe && item is not null && IsStrmItem(item))
         {
             if (CanSkipProbe(item))
             {
@@ -100,7 +91,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     }
 
     private async Task RefreshChangedAlternateStrmVersionsAsync(
-        BaseItem primaryItem,
+        Video primaryItem,
         User user,
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
@@ -126,7 +117,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             }
 
             var alt = _libraryManager.GetItemById(altId);
-            if (alt is null || alt.IsVirtualItem || !IsStrmItem(alt) || !HasChangedStrmTarget(alt))
+            if (alt is null || alt.IsVirtualItem || !HasChangedStrmTarget(alt))
             {
                 continue;
             }
@@ -193,9 +184,9 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             return false;
         }
 
-        if (skipIfUnmodified && item.DateModified != DateTime.MinValue)
+        try
         {
-            try
+            if (skipIfUnmodified && item.DateModified != DateTime.MinValue)
             {
                 var lastWriteUtc = File.GetLastWriteTimeUtc(item.Path);
                 if (lastWriteUtc != DateTime.MinValue
@@ -204,41 +195,25 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
                     return false;
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+            foreach (var rawLine in File.ReadLines(item.Path))
             {
-                return false;
-            }
-        }
+                var target = rawLine.Replace("\t", string.Empty, StringComparison.Ordinal).Trim();
 
-        return TryReadStrmTarget(item.Path, out var diskTarget)
-               && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal);
-    }
-
-    internal static bool TryReadStrmTarget(string path, out string target)
-    {
-        target = null;
-        try
-        {
-            foreach (var rawLine in File.ReadLines(path))
-            {
-                var line = rawLine.Replace("\t", string.Empty, StringComparison.Ordinal).Trim();
-
-                if (!string.IsNullOrEmpty(line) && !line.StartsWith('#'))
+                if (target.Length > 0 && !target.StartsWith('#'))
                 {
-                    target = line;
-                    return true;
+                    return !string.Equals(target, item.ShortcutPath, StringComparison.Ordinal);
                 }
             }
 
             // A readable file with no target is different from a temporarily unreadable file.
-            return true;
+            return item.ShortcutPath is not null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Ignore local read errors and fall back to cached state.
+            return false;
         }
-
-        return false;
     }
 
     // ── All remaining members: 100% delegation to _inner ──

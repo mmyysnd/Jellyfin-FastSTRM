@@ -47,8 +47,8 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     private readonly object _lock = new();
     private readonly SemaphoreSlim _probeGate = new(1, 1);
-    private readonly Channel<Guid> _autoProbeQueue = Channel.CreateUnbounded<Guid>(
-        new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<(Guid ItemId, HashSet<Guid>? DiscoveredIds)> _autoProbeQueue =
+        Channel.CreateUnbounded<(Guid, HashSet<Guid>?)>(new UnboundedChannelOptions { SingleReader = true });
     private readonly ConcurrentDictionary<Guid, byte> _queuedAutoProbeIds = new();
 
     private CancellationTokenSource? _cts;
@@ -145,17 +145,14 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
 
         StopProbe();
-        var tasks = new[] { probeTask, autoProbeTask }.OfType<Task>().ToArray();
-        if (tasks.Length > 0)
+        try
         {
-            try
-            {
-                await Task.WhenAll(tasks).WaitAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                // Host shutdown timed out or was cancelled.
-            }
+            await Task.WhenAll(probeTask ?? Task.CompletedTask, autoProbeTask ?? Task.CompletedTask)
+                .WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Host shutdown timed out or was cancelled.
         }
     }
 
@@ -168,7 +165,7 @@ public sealed class ProbeService : IHostedService, IDisposable
             return;
         }
 
-        TryEnqueueAutoProbe(e.Item!.Id, updateDebounce: true);
+        TryEnqueueAutoProbe(e.Item!.Id);
     }
 
     // ── Public API ──
@@ -266,7 +263,7 @@ public sealed class ProbeService : IHostedService, IDisposable
     {
         try
         {
-            await foreach (var itemId in _autoProbeQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var (itemId, discoveredIds) in _autoProbeQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 try
                 {
@@ -282,7 +279,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                         continue;
                     }
 
-                    EnqueueSiblingStrmVersions(itemId);
+                    EnqueueSiblingStrmVersions(itemId, discoveredIds);
 
                     await ExecuteSerializedProbeAsync(
                         () =>
@@ -430,8 +427,6 @@ public sealed class ProbeService : IHostedService, IDisposable
                 return;
             }
 
-            var waited = false;
-
             var wait = _nextAllowedProbeUtc - DateTime.UtcNow;
             if (wait > TimeSpan.Zero)
             {
@@ -440,15 +435,9 @@ public sealed class ProbeService : IHostedService, IDisposable
                     (int)Math.Ceiling(wait.TotalMilliseconds),
                     GetItemName(item));
                 await Task.Delay(wait, ct).ConfigureAwait(false);
-                waited = true;
             }
 
-            if (await WaitForIdlePlaybackAsync(ct).ConfigureAwait(false))
-            {
-                waited = true;
-            }
-
-            if (waited)
+            if (await WaitForIdlePlaybackAsync(ct).ConfigureAwait(false) || wait > TimeSpan.Zero)
             {
                 // Re-resolve after waiting in case config, playback, or item state changed.
                 item = resolveItem();
@@ -471,27 +460,16 @@ public sealed class ProbeService : IHostedService, IDisposable
                 {
                     _completedProbeCount++;
                     var delay = CalculatePostProbeDelay(_configProvider(), _completedProbeCount);
-                    if (delay > TimeSpan.Zero)
+                    _nextAllowedProbeUtc = delay > TimeSpan.Zero ? DateTime.UtcNow + delay : DateTime.MinValue;
+                    if (delay >= TimeSpan.FromSeconds(1))
                     {
-                        _nextAllowedProbeUtc = DateTime.UtcNow + delay;
-                        if (delay >= TimeSpan.FromSeconds(1))
-                        {
-                            _logger.LogInformation(
-                                "FastSTRM: Rate-limit cooldown {DelaySeconds:0.##}s after {Count} probe(s)",
-                                delay.TotalSeconds,
-                                _completedProbeCount);
-                        }
-                    }
-                    else
-                    {
-                        _nextAllowedProbeUtc = DateTime.MinValue;
+                        _logger.LogInformation(
+                            "FastSTRM: Rate-limit cooldown {DelaySeconds:0.##}s after {Count} probe(s)",
+                            delay.TotalSeconds,
+                            _completedProbeCount);
                     }
                 }
             }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "FastSTRM: Probe task failed unexpectedly");
         }
         finally
         {
@@ -739,7 +717,7 @@ public sealed class ProbeService : IHostedService, IDisposable
             .ToList();
     }
 
-    private void EnqueueSiblingStrmVersions(Guid itemId)
+    private void EnqueueSiblingStrmVersions(Guid itemId, HashSet<Guid>? discoveredIds)
     {
         if (BaseItem.MediaSourceManager is null)
         {
@@ -758,11 +736,13 @@ public sealed class ProbeService : IHostedService, IDisposable
             return;
         }
 
+        // Native alternate lists can span several items. Share the discovered IDs across this ItemAdded event.
+        discoveredIds ??= new HashSet<Guid> { itemId };
         foreach (var source in sources)
         {
             if (source.Type == MediaSourceType.Placeholder
                 || !Guid.TryParse(source.Id, out var altId)
-                || altId == itemId)
+                || discoveredIds.Contains(altId))
             {
                 continue;
             }
@@ -770,7 +750,8 @@ public sealed class ProbeService : IHostedService, IDisposable
             var alt = _libraryManager.GetItemById(altId);
             if (IsAutoProbeCandidate(alt))
             {
-                TryEnqueueAutoProbe(altId);
+                discoveredIds.Add(altId);
+                TryEnqueueAutoProbe(altId, discoveredIds);
             }
         }
     }
@@ -785,19 +766,19 @@ public sealed class ProbeService : IHostedService, IDisposable
            && MediaSourceInterceptor.IsStrmItem(item)
            && !HasStreamInfo(item);
 
-    private void TryEnqueueAutoProbe(Guid itemId, bool updateDebounce = false)
+    private void TryEnqueueAutoProbe(Guid itemId, HashSet<Guid>? discoveredIds = null)
     {
         if (!_queuedAutoProbeIds.TryAdd(itemId, 0))
         {
             return;
         }
 
-        if (updateDebounce)
+        if (discoveredIds is null)
         {
             Interlocked.Exchange(ref _lastItemAddedUtcTicks, DateTime.UtcNow.Ticks);
         }
 
-        if (!_autoProbeQueue.Writer.TryWrite(itemId))
+        if (!_autoProbeQueue.Writer.TryWrite((itemId, discoveredIds)))
         {
             _queuedAutoProbeIds.TryRemove(itemId, out _);
         }

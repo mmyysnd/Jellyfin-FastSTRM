@@ -21,8 +21,9 @@ export default function (view) {
 
     var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
     var pollTimer = null;
+    var statusRequestId = 0;
     var isViewActive = false;
-    var lastState = null;
+    var wasProbeActive = false;
 
     // ── Helpers ──
 
@@ -76,39 +77,43 @@ export default function (view) {
     }
 
     function loadStatus() {
+        if (!isViewActive) {
+            return;
+        }
+
         stopPolling();
+        var requestId = ++statusRequestId;
         return apiGet('FastStrm/Probe/Status')
             .then(function (data) {
-                if (!isViewActive) {
+                if (requestId !== statusRequestId) {
                     return;
                 }
 
-                var wasActive = lastState === 'Running' || lastState === 'Stopping';
-                lastState = data.State;
+                var state = data.State;
+                var isActive = state === 'Running' || state === 'Stopping';
+                var refreshSummary = wasProbeActive && !isActive;
+                wasProbeActive = isActive;
 
-                lblStatus.textContent = '执行状态: ' + (stateMap[data.State] || data.State);
+                lblStatus.textContent = '执行状态: ' + (stateMap[state] || state);
                 lblCurrentItem.textContent = data.CurrentItem || '-';
 
                 var pct = data.Total > 0 ? Math.round((data.Processed / data.Total) * 100) : 0;
                 progressBar.style.width = pct + '%';
 
-                var isActive = data.State === 'Running' || data.State === 'Stopping';
                 btnStart.style.display = isActive ? 'none' : 'inline-flex';
                 btnStop.style.display = isActive ? 'inline-flex' : 'none';
-                btnStop.disabled = data.State === 'Stopping';
+                btnStop.disabled = state === 'Stopping';
 
                 if (isActive) {
-                    schedulePolling();
-                } else if (wasActive) {
+                    pollTimer = setTimeout(loadStatus, 1500);
+                } else if (refreshSummary) {
                     loadSummary();
                 }
             })
             .catch(function (err) {
-                stopPolling();
-                if (!isViewActive) {
-                    return;
+                if (requestId === statusRequestId) {
+                    lblStatus.textContent = formatApiError(err, '执行状态: 获取失败');
                 }
-                lblStatus.textContent = formatApiError(err, '执行状态: 获取失败');
             });
     }
 
@@ -127,23 +132,16 @@ export default function (view) {
 
     // ── Polling ──
 
-    function schedulePolling() {
-        stopPolling();
-        pollTimer = setTimeout(loadStatus, 1500);
-    }
-
     function stopPolling() {
-        if (pollTimer) {
-            clearTimeout(pollTimer);
-            pollTimer = null;
-        }
+        clearTimeout(pollTimer);
+        pollTimer = null;
     }
 
-    function postProbeAction(path, errorFallback, nextState) {
+    function postProbeAction(path, errorFallback, startsProbe) {
         return apiPost(path)
             .then(function () {
-                if (nextState) {
-                    lastState = nextState;
+                if (startsProbe) {
+                    wasProbeActive = true;
                 }
             })
             .catch(function (err) {
@@ -158,7 +156,7 @@ export default function (view) {
         postProbeAction(
             'FastStrm/Probe/Start?mode=' + encodeURIComponent(selectMode.value),
             '启动预探测任务失败。',
-            'Running'
+            true
         );
     });
 
@@ -188,7 +186,7 @@ export default function (view) {
 
     view.addEventListener('viewshow', function () {
         isViewActive = true;
-        lastState = null;
+        wasProbeActive = false;
         loadSummary();
         loadStatus();
         loadConfig();
@@ -196,6 +194,7 @@ export default function (view) {
 
     view.addEventListener('viewhide', function () {
         isViewActive = false;
+        statusRequestId++;
         stopPolling();
     });
 }
