@@ -69,7 +69,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             _logger.LogInformation(
                 "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
                 item.Name,
-                item.RunTimeTicks.Value);
+                item.RunTimeTicks);
 
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe: false, enablePathSubstitution, cancellationToken)
@@ -85,29 +85,12 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
     private bool CanSkipProbe(BaseItem item)
     {
-        if (!item.RunTimeTicks.HasValue || item.RunTimeTicks.Value <= 0)
+        if (!HasUsableStreamInfo(item, _inner))
         {
             return false;
         }
 
-        if (item.IsShortcut && string.IsNullOrEmpty(item.ShortcutPath))
-        {
-            return false;
-        }
-
-        var expectedStreamType = item.MediaType == MediaType.Audio
-            ? MediaStreamType.Audio
-            : MediaStreamType.Video;
-
-        var streams = _inner.GetMediaStreams(item.Id);
-        if (streams == null || !streams.Any(s => s.Type == expectedStreamType))
-        {
-            return false;
-        }
-
-        if (item.IsShortcut
-            && TryReadStrmTarget(item.Path, out var diskTarget)
-            && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal))
+        if (HasChangedStrmTarget(item))
         {
             _logger.LogInformation(
                 "FastSTRM: Detected .strm content change for {Name}, allowing ffprobe to refresh",
@@ -117,6 +100,25 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
         return true;
     }
+
+    internal static bool HasUsableStreamInfo(BaseItem item, IMediaSourceManager mediaSourceManager)
+    {
+        if (item.RunTimeTicks is not > 0 || (item.IsShortcut && string.IsNullOrEmpty(item.ShortcutPath)))
+        {
+            return false;
+        }
+
+        var expectedStreamType = item.MediaType == MediaType.Audio
+            ? MediaStreamType.Audio
+            : MediaStreamType.Video;
+
+        return mediaSourceManager.GetMediaStreams(item.Id)?.Any(s => s.Type == expectedStreamType) == true;
+    }
+
+    internal static bool HasChangedStrmTarget(BaseItem item)
+        => item.IsShortcut
+           && TryReadStrmTarget(item.Path, out var diskTarget)
+           && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal);
 
     private static bool TryReadStrmTarget(string path, out string target)
     {

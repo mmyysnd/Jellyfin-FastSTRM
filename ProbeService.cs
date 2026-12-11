@@ -136,7 +136,6 @@ public sealed class ProbeService : IHostedService, IDisposable
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         _libraryManager.ItemAdded -= OnItemAdded;
-        StopProbe();
 
         Task? probeTask;
         Task? autoProbeTask;
@@ -148,6 +147,7 @@ public sealed class ProbeService : IHostedService, IDisposable
             autoProbeTask = _autoProbeTask;
         }
 
+        StopProbe();
         var tasks = new[] { probeTask, autoProbeTask }.Where(t => t is not null).Cast<Task>().ToArray();
         if (tasks.Length > 0)
         {
@@ -188,13 +188,11 @@ public sealed class ProbeService : IHostedService, IDisposable
             return;
         }
 
+        Interlocked.Exchange(ref _lastItemAddedUtcTicks, DateTime.UtcNow.Ticks);
         if (!_autoProbeQueue.Writer.TryWrite(item.Id))
         {
             _queuedAutoProbeIds.TryRemove(item.Id, out _);
-            return;
         }
-
-        Interlocked.Exchange(ref _lastItemAddedUtcTicks, DateTime.UtcNow.Ticks);
     }
 
     // ── Public API ──
@@ -228,7 +226,7 @@ public sealed class ProbeService : IHostedService, IDisposable
     {
         lock (_lock)
         {
-            if (State != "Idle")
+            if (State != "Idle" || _disposed || _shutdownCts is not { IsCancellationRequested: false })
             {
                 return false;
             }
@@ -536,6 +534,7 @@ public sealed class ProbeService : IHostedService, IDisposable
     /// </summary>
     private async Task ProbeItemAsync(BaseItem item, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         using var probeCts = new CancellationTokenSource();
         using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var probeTask = RunProbeCoreAsync(item, probeCts.Token);
@@ -841,25 +840,9 @@ public sealed class ProbeService : IHostedService, IDisposable
            && item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase);
 
     private static bool HasStreamInfo(BaseItem item)
-    {
-        if (!item.RunTimeTicks.HasValue || item.RunTimeTicks.Value <= 0)
-        {
-            return false;
-        }
-
-        if (item.IsShortcut && string.IsNullOrEmpty(item.ShortcutPath))
-        {
-            return false;
-        }
-
-        if (item.Width > 0)
-        {
-            return true;
-        }
-
-        return BaseItem.MediaSourceManager is null
-            || item.GetMediaStreams().Any(s => s.Type == MediaStreamType.Video);
-    }
+        => BaseItem.MediaSourceManager is { } mediaSourceManager
+           && MediaSourceInterceptor.HasUsableStreamInfo(item, mediaSourceManager)
+           && !MediaSourceInterceptor.HasChangedStrmTarget(item);
 
     public void Dispose()
     {
