@@ -19,8 +19,10 @@ export default function (view) {
     var txtProbeBatchPauseSeconds = view.querySelector('#txtProbeBatchPauseSeconds');
     var form = view.querySelector('.fastStrmConfigurationForm');
 
+    var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
     var pollTimer = null;
     var isViewActive = false;
+    var lastState = null;
 
     // ── Helpers ──
 
@@ -74,31 +76,31 @@ export default function (view) {
     }
 
     function loadStatus() {
-        var wasPolling = pollTimer !== null;
+        stopPolling();
         return apiGet('FastStrm/Probe/Status')
             .then(function (data) {
                 if (!isViewActive) {
                     return;
                 }
 
-                var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
+                var wasActive = lastState === 'Running' || lastState === 'Stopping';
+                lastState = data.State;
+
                 lblStatus.textContent = '执行状态: ' + (stateMap[data.State] || data.State);
                 lblCurrentItem.textContent = data.CurrentItem || '-';
 
                 var pct = data.Total > 0 ? Math.round((data.Processed / data.Total) * 100) : 0;
                 progressBar.style.width = pct + '%';
 
-                if (data.State === 'Running' || data.State === 'Stopping') {
-                    btnStart.style.display = 'none';
-                    btnStop.style.display = 'inline-flex';
-                    startPolling();
-                } else {
-                    btnStart.style.display = 'inline-flex';
-                    btnStop.style.display = 'none';
-                    stopPolling();
-                    if (wasPolling) {
-                        loadSummary();
-                    }
+                var isActive = data.State === 'Running' || data.State === 'Stopping';
+                btnStart.style.display = isActive ? 'none' : 'inline-flex';
+                btnStop.style.display = isActive ? 'inline-flex' : 'none';
+                btnStop.disabled = data.State === 'Stopping';
+
+                if (isActive) {
+                    schedulePolling();
+                } else if (wasActive) {
+                    loadSummary();
                 }
             })
             .catch(function (err) {
@@ -125,41 +127,43 @@ export default function (view) {
 
     // ── Polling ──
 
-    function startPolling() {
-        if (!pollTimer) {
-            pollTimer = setInterval(loadStatus, 1500);
-        }
+    function schedulePolling() {
+        stopPolling();
+        pollTimer = setTimeout(loadStatus, 1500);
     }
 
     function stopPolling() {
         if (pollTimer) {
-            clearInterval(pollTimer);
+            clearTimeout(pollTimer);
             pollTimer = null;
         }
+    }
+
+    function postProbeAction(path, errorFallback, nextState) {
+        return apiPost(path)
+            .then(function () {
+                if (nextState) {
+                    lastState = nextState;
+                }
+            })
+            .catch(function (err) {
+                showErrorAlert(formatApiError(err, errorFallback));
+            })
+            .then(loadStatus);
     }
 
     // ── Event handlers ──
 
     btnStart.addEventListener('click', function () {
-        apiPost('FastStrm/Probe/Start?mode=' + encodeURIComponent(selectMode.value))
-            .then(function () {
-                loadStatus();
-            })
-            .catch(function (err) {
-                showErrorAlert(formatApiError(err, '启动预探测任务失败。'));
-                loadStatus();
-            });
+        postProbeAction(
+            'FastStrm/Probe/Start?mode=' + encodeURIComponent(selectMode.value),
+            '启动预探测任务失败。',
+            'Running'
+        );
     });
 
     btnStop.addEventListener('click', function () {
-        apiPost('FastStrm/Probe/Stop')
-            .then(function () {
-                loadStatus();
-            })
-            .catch(function (err) {
-                showErrorAlert(formatApiError(err, '停止预探测任务失败。'));
-                loadStatus();
-            });
+        postProbeAction('FastStrm/Probe/Stop', '停止预探测任务失败。');
     });
 
     form.addEventListener('submit', function (e) {
@@ -184,6 +188,7 @@ export default function (view) {
 
     view.addEventListener('viewshow', function () {
         isViewActive = true;
+        lastState = null;
         loadSummary();
         loadStatus();
         loadConfig();

@@ -9,11 +9,10 @@ using System.Threading.Tasks;
 using FastSTRM.Configuration;
 using Jellyfin.Data.Enums;
 using MediaBrowser.Controller.Entities;
-using MediaBrowser.Controller.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Providers;
 using MediaBrowser.Controller.Session;
-using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -146,7 +145,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         }
 
         StopProbe();
-        var tasks = new[] { probeTask, autoProbeTask }.Where(t => t is not null).Cast<Task>().ToArray();
+        var tasks = new[] { probeTask, autoProbeTask }.OfType<Task>().ToArray();
         if (tasks.Length > 0)
         {
             try
@@ -164,33 +163,12 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     internal void OnItemAdded(object? sender, ItemChangeEventArgs e)
     {
-        var config = _configProvider();
-        if (config is not { EnableAutoProbe: true })
+        if (!IsAutoProbeEnabled() || !IsAutoProbeCandidate(e.Item))
         {
             return;
         }
 
-        var item = e.Item;
-        if (item is null
-            || item.Id == Guid.Empty
-            || item.MediaType != MediaType.Video
-            || item.IsVirtualItem
-            || !MediaSourceInterceptor.IsStrmItem(item)
-            || HasStreamInfo(item))
-        {
-            return;
-        }
-
-        if (!_queuedAutoProbeIds.TryAdd(item.Id, 0))
-        {
-            return;
-        }
-
-        Interlocked.Exchange(ref _lastItemAddedUtcTicks, DateTime.UtcNow.Ticks);
-        if (!_autoProbeQueue.Writer.TryWrite(item.Id))
-        {
-            _queuedAutoProbeIds.TryRemove(item.Id, out _);
-        }
+        TryEnqueueAutoProbe(e.Item!.Id, updateDebounce: true);
     }
 
     // ── Public API ──
@@ -292,14 +270,14 @@ public sealed class ProbeService : IHostedService, IDisposable
             {
                 try
                 {
-                    if (_configProvider() is not { EnableAutoProbe: true })
+                    if (!IsAutoProbeEnabled())
                     {
                         continue;
                     }
 
                     await WaitForAutoProbeDebounceAsync(ct).ConfigureAwait(false);
 
-                    if (_configProvider() is not { EnableAutoProbe: true })
+                    if (!IsAutoProbeEnabled())
                     {
                         continue;
                     }
@@ -309,18 +287,13 @@ public sealed class ProbeService : IHostedService, IDisposable
                     await ExecuteSerializedProbeAsync(
                         () =>
                         {
-                            if (_configProvider() is not { EnableAutoProbe: true })
+                            if (!IsAutoProbeEnabled())
                             {
                                 return null;
                             }
 
                             var item = _libraryManager.GetItemById(itemId);
-                            if (item is null || item.IsVirtualItem || !MediaSourceInterceptor.IsStrmItem(item) || HasStreamInfo(item))
-                            {
-                                return null;
-                            }
-
-                            return item;
+                            return IsAutoProbeCandidate(item) ? item : null;
                         },
                         item => _logger.LogInformation("FastSTRM: Auto-probing new item {Name}", item.Name),
                         ct).ConfigureAwait(false);
@@ -355,7 +328,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                 items = items.Where(i => !HasStreamInfo(i)).ToList();
             }
 
-            var itemEntries = items.Select(i => (i.Id, Name: i.Name ?? i.Path ?? string.Empty)).ToList();
+            var itemEntries = items.Select(i => (i.Id, Name: GetItemName(i))).ToList();
             lock (_lock)
             {
                 TotalItems = itemEntries.Count;
@@ -397,7 +370,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                         },
                         item =>
                         {
-                            var name = item.Name ?? item.Path ?? fallbackName;
+                            var name = GetItemName(item, fallbackName);
                             lock (_lock)
                             {
                                 CurrentItemName = name;
@@ -425,6 +398,10 @@ public sealed class ProbeService : IHostedService, IDisposable
                     ProcessedItems++;
                 }
             }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "FastSTRM: Probe task failed unexpectedly");
         }
         finally
         {
@@ -461,7 +438,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                 _logger.LogDebug(
                     "FastSTRM: Waiting {DelayMs} ms before next probe for {Name}",
                     (int)Math.Ceiling(wait.TotalMilliseconds),
-                    item.Name ?? item.Path ?? string.Empty);
+                    GetItemName(item));
                 await Task.Delay(wait, ct).ConfigureAwait(false);
                 waited = true;
             }
@@ -512,6 +489,10 @@ public sealed class ProbeService : IHostedService, IDisposable
                 }
             }
         }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "FastSTRM: Probe task failed unexpectedly");
+        }
         finally
         {
             if (!_disposed)
@@ -552,7 +533,7 @@ public sealed class ProbeService : IHostedService, IDisposable
 
         probeCts.Cancel();
 
-        var itemName = item.Name ?? item.Path ?? string.Empty;
+        var itemName = GetItemName(item);
         try
         {
             await probeTask.WaitAsync(ProbeUnwindGracePeriod).ConfigureAwait(false);
@@ -600,14 +581,7 @@ public sealed class ProbeService : IHostedService, IDisposable
             ? new DirectoryService(_fileSystem)
             : _fallbackDirectoryService!;
 
-        var refreshOptions = new MetadataRefreshOptions(directoryService)
-        {
-            EnableRemoteContentProbe = true,
-            MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
-            ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
-            ReplaceAllMetadata = false,
-            ReplaceAllImages = false
-        };
+        var refreshOptions = MediaSourceInterceptor.CreateProbeRefreshOptions(directoryService);
 
         if (await TryDirectProbeAsync(item, refreshOptions, directoryService, ct).ConfigureAwait(false))
         {
@@ -639,17 +613,11 @@ public sealed class ProbeService : IHostedService, IDisposable
             await video.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, ct).ConfigureAwait(false);
         }
 
-        string? targetBefore = null;
-        var hadTargetBefore = video.IsShortcut
-            && MediaSourceInterceptor.TryReadStrmTarget(video.Path, out targetBefore);
-
         var updateType = await provider.FetchAsync(video, options, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
 
         // Guard against the .strm target changing mid-probe so stale stream info never overwrites the new target.
-        if (video.IsShortcut
-            && MediaSourceInterceptor.TryReadStrmTarget(video.Path, out var targetAfter)
-            && (!hadTargetBefore || !string.Equals(targetBefore, targetAfter, StringComparison.Ordinal)))
+        if (StrmTargetChangeProvider.HasChanged(video))
         {
             _logger.LogInformation(
                 "FastSTRM: .strm target changed during probe for {Name}, discarding stale probe result",
@@ -792,27 +760,51 @@ public sealed class ProbeService : IHostedService, IDisposable
 
         foreach (var source in sources)
         {
-            if (!Guid.TryParse(source.Id, out var altId) || altId == itemId)
+            if (source.Type == MediaSourceType.Placeholder
+                || !Guid.TryParse(source.Id, out var altId)
+                || altId == itemId)
             {
                 continue;
             }
 
             var alt = _libraryManager.GetItemById(altId);
-            if (alt is null
-                || alt.MediaType != MediaType.Video
-                || alt.IsVirtualItem
-                || !MediaSourceInterceptor.IsStrmItem(alt)
-                || HasStreamInfo(alt))
+            if (IsAutoProbeCandidate(alt))
             {
-                continue;
-            }
-
-            if (_queuedAutoProbeIds.TryAdd(altId, 0) && !_autoProbeQueue.Writer.TryWrite(altId))
-            {
-                _queuedAutoProbeIds.TryRemove(altId, out _);
+                TryEnqueueAutoProbe(altId);
             }
         }
     }
+
+    private bool IsAutoProbeEnabled() => _configProvider() is { EnableAutoProbe: true };
+
+    private static bool IsAutoProbeCandidate(BaseItem? item)
+        => item is not null
+           && item.Id != Guid.Empty
+           && item.MediaType == MediaType.Video
+           && !item.IsVirtualItem
+           && MediaSourceInterceptor.IsStrmItem(item)
+           && !HasStreamInfo(item);
+
+    private void TryEnqueueAutoProbe(Guid itemId, bool updateDebounce = false)
+    {
+        if (!_queuedAutoProbeIds.TryAdd(itemId, 0))
+        {
+            return;
+        }
+
+        if (updateDebounce)
+        {
+            Interlocked.Exchange(ref _lastItemAddedUtcTicks, DateTime.UtcNow.Ticks);
+        }
+
+        if (!_autoProbeQueue.Writer.TryWrite(itemId))
+        {
+            _queuedAutoProbeIds.TryRemove(itemId, out _);
+        }
+    }
+
+    private static string GetItemName(BaseItem item, string fallback = "")
+        => item.Name ?? item.Path ?? fallback;
 
     private static bool HasFastStreamInfo(BaseItem item)
         => item.RunTimeTicks is > 0
@@ -837,25 +829,11 @@ public sealed class ProbeService : IHostedService, IDisposable
         lock (_lock)
         {
             _autoProbeQueue.Writer.TryComplete();
-            try
-            {
-                _cts?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
+            _cts?.Cancel();
             _cts?.Dispose();
             _cts = null;
 
-            try
-            {
-                _shutdownCts?.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
+            _shutdownCts?.Cancel();
             _shutdownCts?.Dispose();
             _shutdownCts = null;
         }

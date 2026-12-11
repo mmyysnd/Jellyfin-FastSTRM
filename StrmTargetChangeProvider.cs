@@ -28,7 +28,7 @@ public sealed class StrmTargetChangeProvider(
 
     public bool HasChanged(BaseItem item, IDirectoryService directoryService) => HasChanged(item);
 
-    private static bool HasChanged(BaseItem item)
+    internal static bool HasChanged(BaseItem item)
         => (!string.IsNullOrEmpty(item.ShortcutPath) || item.RunTimeTicks is > 0)
            && MediaSourceInterceptor.HasChangedStrmTarget(item);
 

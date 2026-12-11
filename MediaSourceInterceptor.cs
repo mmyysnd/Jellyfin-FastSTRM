@@ -78,26 +78,21 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
                 .ConfigureAwait(false);
         }
 
-        if (!IsStrmItem(item))
+        if (IsStrmItem(item))
         {
-            return await _inner.GetPlaybackMediaSources(
-                item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
-                .ConfigureAwait(false);
+            if (CanSkipProbe(item))
+            {
+                _logger.LogInformation(
+                    "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
+                    item.Name,
+                    item.RunTimeTicks);
+                allowMediaProbe = false;
+            }
+            else
+            {
+                _logger.LogInformation("FastSTRM: Allowing ffprobe for {Name}", item.Name);
+            }
         }
-
-        if (CanSkipProbe(item))
-        {
-            _logger.LogInformation(
-                "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
-                item.Name,
-                item.RunTimeTicks);
-
-            return await _inner.GetPlaybackMediaSources(
-                item, user, allowMediaProbe: false, enablePathSubstitution, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        _logger.LogInformation("FastSTRM: Allowing ffprobe for {Name}", item.Name);
 
         return await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
@@ -131,7 +126,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             }
 
             var alt = _libraryManager.GetItemById(altId);
-            if (alt is null || !IsStrmItem(alt) || !HasChangedStrmTarget(alt))
+            if (alt is null || alt.IsVirtualItem || !IsStrmItem(alt) || !HasChangedStrmTarget(alt))
             {
                 continue;
             }
@@ -141,14 +136,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
                 alt.Name);
 
             await alt.RefreshMetadata(
-                new MetadataRefreshOptions(new DirectoryService(_fileSystem))
-                {
-                    EnableRemoteContentProbe = true,
-                    MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
-                    ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
-                    ReplaceAllMetadata = false,
-                    ReplaceAllImages = false
-                },
+                CreateProbeRefreshOptions(new DirectoryService(_fileSystem)),
                 cancellationToken).ConfigureAwait(false);
         }
     }
@@ -184,6 +172,16 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
         return mediaSourceManager.GetMediaStreams(item.Id)?.Any(s => s.Type == expectedStreamType) == true;
     }
+
+    internal static MetadataRefreshOptions CreateProbeRefreshOptions(IDirectoryService directoryService)
+        => new(directoryService)
+        {
+            EnableRemoteContentProbe = true,
+            MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+            ImageRefreshMode = MetadataRefreshMode.ValidationOnly,
+            ReplaceAllMetadata = false,
+            ReplaceAllImages = false
+        };
 
     internal static bool IsStrmItem(BaseItem item)
         => item.Path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true;
@@ -223,11 +221,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         {
             foreach (var rawLine in File.ReadLines(path))
             {
-                var line = rawLine
-                    .Replace("\t", string.Empty, StringComparison.Ordinal)
-                    .Replace("\r", string.Empty, StringComparison.Ordinal)
-                    .Replace("\n", string.Empty, StringComparison.Ordinal)
-                    .Trim();
+                var line = rawLine.Replace("\t", string.Empty, StringComparison.Ordinal).Trim();
 
                 if (!string.IsNullOrEmpty(line) && !line.StartsWith('#'))
                 {

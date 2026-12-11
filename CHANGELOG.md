@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.2.0] - 2026-12-11
+
+### ✨ Changed
+- 精简代码结构，清理冗余逻辑并优化细节实现。
+
+---
+
 ## [3.1.4] - 2026-12-11
 
 ### ✨ Improved (性能优化)
