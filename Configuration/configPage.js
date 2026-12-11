@@ -20,6 +20,7 @@ export default function (view) {
     var form = view.querySelector('.fastStrmConfigurationForm');
 
     var pollTimer = null;
+    var isViewActive = false;
 
     // ── Helpers ──
 
@@ -73,8 +74,13 @@ export default function (view) {
     }
 
     function loadStatus() {
+        var wasPolling = pollTimer !== null;
         return apiGet('FastStrm/Probe/Status')
             .then(function (data) {
+                if (!isViewActive) {
+                    return;
+                }
+
                 var stateMap = { Idle: '空闲', Running: '运行中', Stopping: '停止中' };
                 lblStatus.textContent = '执行状态: ' + (stateMap[data.State] || data.State);
                 lblCurrentItem.textContent = data.CurrentItem || '-';
@@ -90,10 +96,16 @@ export default function (view) {
                     btnStart.style.display = 'inline-flex';
                     btnStop.style.display = 'none';
                     stopPolling();
-                    loadSummary();
+                    if (wasPolling) {
+                        loadSummary();
+                    }
                 }
             })
             .catch(function (err) {
+                stopPolling();
+                if (!isViewActive) {
+                    return;
+                }
                 lblStatus.textContent = formatApiError(err, '执行状态: 获取失败');
             });
     }
@@ -171,12 +183,14 @@ export default function (view) {
     // ── Page lifecycle ──
 
     view.addEventListener('viewshow', function () {
+        isViewActive = true;
         loadSummary();
         loadStatus();
         loadConfig();
     });
 
     view.addEventListener('viewhide', function () {
+        isViewActive = false;
         stopPolling();
     });
 }

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.1.1] - 2026-12-11
+
+### ✨ Improved (探测引擎增强)
+- **直调内置 `ProbeProvider` 绕过远端元数据刮削**：
+  - 后台预探测与入库自动探测优先直接调用 Jellyfin 内置 `ProbeProvider.FetchAsync`，完全跳过 TMDB / TVDB / OMDb 等远端刮削器和图片刷新，显著提升探测速度并避免触发元数据接口限流（不可用时自动回退至 `RefreshMetadata`）。
+  - 改为按次构建新鲜的 `DirectoryService` 实例，避免复用的单例缓存导致 `.strm` 修改时间与新增外挂字幕无法及时生效。
+- **播放时自动避让暂停后台探测**：
+  - 注入 `ISessionManager` 监测活跃播放会话，在有客户端正在播放时自动暂停后台批量/入库探测，播放结束后自动恢复，避免与前端播放抢占网盘/直链并发连接；恢复后会重新校验条目状态，已通过播放探测的条目自动跳过。
+- **入库自动探测轻量滑动防抖**：
+  - 监听 `ItemAdded` 后引入 30 秒滑动防抖窗口，待媒体库批量扫描与元数据刮削稳定后再顺次探测，减少与扫描任务的数据库与锁竞争。
+
+### 🐛 Fixed (Bug 修复)
+- **修复单条探测无超时导致的永久阻塞**：为单条 `ffprobe` 探测增加 60 秒超时保护，遇到挂死的网盘/直链时自动超时跳过，不再永久锁死共享限流闸门。
+- **完善 `.strm` 秒开跳过判定与内容变更检测**：
+  - 拦截跳过 `ffprobe` 前同步校验 `ShortcutPath` 非空、数据库存在有效主媒体流（视频/音频），防止异常记录误跳导致起播失败。
+  - 轻量比对本地 `.strm` 文件首条有效 URL 与 `ShortcutPath`，磁盘内容变更后自动放行官方探测以刷新链接与流信息；当 `allowMediaProbe == false` 时直接透传免去多余查询。
+- **修复后台队列持有过期 `BaseItem` 引用及并发细节**：
+  - 自动探测队列与批量任务改为仅存 `Guid`，探测前实时通过 `GetItemById` 拉取最新状态，避免脏数据覆盖、重复探测或误探已删除条目；统一过滤 `MediaType.Video` 与虚拟条目。
+  - 修复 `ExecuteSerializedProbeAsync` 先等冷却再校验是否需要探测的空等问题；将 `StartProbe` 的全库查询移出 `_lock` 锁外；完善 `Dispose` 生命周期与 `_probeGate` 释放保护。
+- **修复 DI 装饰器链式兼容问题**：`PluginServiceRegistrator` 改为 `LastOrDefault` 以兼容多插件同时装饰 `IMediaSourceManager`，并仅在拥有底层实例所有权时执行释放。
+- **修复控制台页面轮询泄漏与重复查库**：`configPage.js` 增加 `isViewActive` 生命周期守卫，杜绝离开页面后异步回调重启定时器；修复空闲态打开页面重复请求两次 `Summary` 及轮询出错未停止的问题。
+
+---
+
 ## [3.1.0] - 2026-12-03
 
 ### ✨ Added & Improved

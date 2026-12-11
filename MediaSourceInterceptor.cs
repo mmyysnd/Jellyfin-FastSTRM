@@ -2,8 +2,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -25,11 +28,17 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 {
     private readonly IMediaSourceManager _inner;
     private readonly ILogger<MediaSourceInterceptor> _logger;
+    private readonly bool _ownsInner;
+    private bool _disposed;
 
-    public MediaSourceInterceptor(IMediaSourceManager inner, ILogger<MediaSourceInterceptor> logger)
+    public MediaSourceInterceptor(
+        IMediaSourceManager inner,
+        ILogger<MediaSourceInterceptor> logger,
+        bool ownsInner = true)
     {
         _inner = inner;
         _logger = logger;
+        _ownsInner = ownsInner;
         _logger.LogInformation(
             "FastSTRM: MediaSourceInterceptor initialized (wrapping {InnerType}).",
             inner.GetType().Name);
@@ -37,9 +46,9 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
     /// <summary>
     /// Core interception point — three-way routing for .strm playback:
-    /// 1. Non-.strm → passthrough (allowMediaProbe unchanged)
-    /// 2. .strm with RunTimeTicks > 0 → allowMediaProbe = false (skip ffprobe)
-    /// 3. .strm without stream info → allowMediaProbe unchanged (let official probe run)
+    /// 1. Non-.strm or allowMediaProbe == false → passthrough
+    /// 2. .strm with valid stream info and unchanged target URL → allowMediaProbe = false (skip ffprobe)
+    /// 3. .strm missing stream info/ShortcutPath or changed on disk → allowMediaProbe = true (let official probe run)
     /// </summary>
     public async Task<IReadOnlyList<MediaSourceInfo>> GetPlaybackMediaSources(
         BaseItem item,
@@ -48,46 +57,98 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (item.Path == null || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
+        if (!allowMediaProbe || item?.Path == null || !item.Path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase))
         {
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        if (item.RunTimeTicks.HasValue && item.RunTimeTicks.Value > 0)
+        if (CanSkipProbe(item))
         {
-            if (allowMediaProbe)
-            {
-                _logger.LogInformation(
-                    "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
-                    item.Name,
-                    item.RunTimeTicks.Value);
-            }
-            else
-            {
-                _logger.LogDebug(
-                    "FastSTRM: Passing through .strm playback source for {Name} (allowMediaProbe=false)",
-                    item.Name);
-            }
+            _logger.LogInformation(
+                "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
+                item.Name,
+                item.RunTimeTicks.Value);
 
             return await _inner.GetPlaybackMediaSources(
                 item, user, allowMediaProbe: false, enablePathSubstitution, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        if (allowMediaProbe)
-        {
-            _logger.LogInformation("FastSTRM: Allowing ffprobe for first-play {Name}", item.Name);
-        }
-        else
-        {
-            _logger.LogDebug("FastSTRM: Passing through first-play {Name} (allowMediaProbe=false)", item.Name);
-        }
+        _logger.LogInformation("FastSTRM: Allowing ffprobe for {Name}", item.Name);
 
         return await _inner.GetPlaybackMediaSources(
             item, user, allowMediaProbe, enablePathSubstitution, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    private bool CanSkipProbe(BaseItem item)
+    {
+        if (!item.RunTimeTicks.HasValue || item.RunTimeTicks.Value <= 0)
+        {
+            return false;
+        }
+
+        if (item.IsShortcut && string.IsNullOrEmpty(item.ShortcutPath))
+        {
+            return false;
+        }
+
+        var expectedStreamType = item.MediaType == MediaType.Audio
+            ? MediaStreamType.Audio
+            : MediaStreamType.Video;
+
+        var streams = _inner.GetMediaStreams(item.Id);
+        if (streams == null || !streams.Any(s => s.Type == expectedStreamType))
+        {
+            return false;
+        }
+
+        if (item.IsShortcut
+            && TryReadStrmTarget(item.Path, out var diskTarget)
+            && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal))
+        {
+            _logger.LogInformation(
+                "FastSTRM: Detected .strm content change for {Name}, allowing ffprobe to refresh",
+                item.Name);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryReadStrmTarget(string path, out string target)
+    {
+        target = null;
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return false;
+            }
+
+            foreach (var rawLine in File.ReadLines(path))
+            {
+                var line = rawLine
+                    .Replace("\t", string.Empty, StringComparison.Ordinal)
+                    .Replace("\r", string.Empty, StringComparison.Ordinal)
+                    .Replace("\n", string.Empty, StringComparison.Ordinal)
+                    .Trim();
+
+                if (!string.IsNullOrEmpty(line) && !line.StartsWith('#'))
+                {
+                    target = line;
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore local read errors and fall back to cached state.
+        }
+
+        return false;
     }
 
     // ── All remaining members: 100% delegation to _inner ──
@@ -154,7 +215,13 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
     public void Dispose()
     {
-        if (_inner is IDisposable disposable)
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_ownsInner && _inner is IDisposable disposable)
         {
             disposable.Dispose();
         }

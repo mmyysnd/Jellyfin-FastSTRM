@@ -22,8 +22,8 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<ProbeService>();
         serviceCollection.AddSingleton<IHostedService>(sp => sp.GetRequiredService<ProbeService>());
 
-        // Decorate IMediaSourceManager with our interceptor
-        var descriptor = serviceCollection.FirstOrDefault(d => d.ServiceType == typeof(IMediaSourceManager));
+        // Decorate IMediaSourceManager with our interceptor (LastOrDefault matches DI last-wins resolution)
+        var descriptor = serviceCollection.LastOrDefault(d => d.ServiceType == typeof(IMediaSourceManager));
         if (descriptor is null)
         {
             return;
@@ -36,23 +36,28 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             {
                 // Resolve the original implementation regardless of registration style
                 IMediaSourceManager inner;
+                bool ownsInner;
                 if (descriptor.ImplementationInstance is not null)
                 {
                     inner = (IMediaSourceManager)descriptor.ImplementationInstance;
+                    ownsInner = false;
                 }
                 else if (descriptor.ImplementationFactory is not null)
                 {
                     inner = (IMediaSourceManager)descriptor.ImplementationFactory(sp);
+                    ownsInner = true;
                 }
                 else
                 {
                     inner = (IMediaSourceManager)ActivatorUtilities.CreateInstance(
                         sp, descriptor.ImplementationType!);
+                    ownsInner = true;
                 }
 
                 return new MediaSourceInterceptor(
                     inner,
-                    sp.GetRequiredService<ILogger<MediaSourceInterceptor>>());
+                    sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(),
+                    ownsInner);
             },
             descriptor.Lifetime));
     }
