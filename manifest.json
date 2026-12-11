@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "3.1.2.0",
+        "changelog": "### 🐛 Fixed (Bug 修复)\n\n- 按插件清单声明的最低 ABI `10.11.0.0` 编译，修复 Jellyfin 10.11.0 无法加载插件的问题。\n- 增量预探测和控制台统计统一校验主媒体流和 STRM 目标。磁盘链接与库内链接不一致，或条目仅残留分辨率但缺少视频流时，会纳入增量探测。\n- 修复自动探测入队时的防抖竞态。Jellyfin 停机期间拒绝启动新的手动预探测，已取消的任务直接跳过本次探测。\n\n### 已知问题\n\n- 库扫描或探测失败若先更新了 STRM 链接，起播仍可能沿用此前的流信息。\n- 停止后台探测时，探测同一链接的前台请求也可能被中断。\n\n---",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/mmyysnd/Jellyfin-FastSTRM/releases/download/v3.1.2/FastSTRM.zip",
+        "checksum": "a7694966a97728021dfe0c4241b4e02a",
+        "timestamp": "2026-12-11T08:43:39Z"
+      },
+      {
         "version": "3.1.1.0",
         "changelog": "### ✨ Improved (探测引擎增强)\n- **直调内置 `ProbeProvider` 绕过远端元数据刮削**：\n  - 后台预探测与入库自动探测优先直接调用 Jellyfin 内置 `ProbeProvider.FetchAsync`，完全跳过 TMDB / TVDB / OMDb 等远端刮削器和图片刷新，显著提升探测速度并避免触发元数据接口限流（不可用时自动回退至 `RefreshMetadata`）。\n  - 改为按次构建新鲜的 `DirectoryService` 实例，避免复用的单例缓存导致 `.strm` 修改时间与新增外挂字幕无法及时生效。\n- **播放时自动避让暂停后台探测**：\n  - 注入 `ISessionManager` 监测活跃播放会话，在有客户端正在播放时自动暂停后台批量/入库探测，播放结束后自动恢复，避免与前端播放抢占网盘/直链并发连接；恢复后会重新校验条目状态，已通过播放探测的条目自动跳过。\n- **入库自动探测轻量滑动防抖**：\n  - 监听 `ItemAdded` 后引入 30 秒滑动防抖窗口，待媒体库批量扫描与元数据刮削稳定后再顺次探测，减少与扫描任务的数据库与锁竞争。\n\n### 🐛 Fixed (Bug 修复)\n- **修复单条探测无超时导致的永久阻塞及超时/停止后 `ffprobe` 进程连接残留**：为单条 `ffprobe` 探测增加 60 秒超时保护；并在超时或手动停止时先精准终止本次探测的 `ffprobe` 子进程再取消任务，解决 Jellyfin 10.11 / 12.0–12.4 内核取消探测时不回收子进程与 HTTP 连接的问题。\n- **完善 `.strm` 秒开跳过判定与内容变更检测**：\n  - 拦截跳过 `ffprobe` 前同步校验 `ShortcutPath` 非空、数据库存在有效主媒体流（视频/音频），防止异常记录误跳导致起播失败。\n  - 轻量比对本地 `.strm` 文件首条有效 URL 与 `ShortcutPath`，磁盘内容变更后自动放行官方探测以刷新链接与流信息；当 `allowMediaProbe == false` 时直接透传免去多余查询。\n- **修复后台队列持有过期 `BaseItem` 引用及并发细节**：\n  - 自动探测队列与批量任务改为仅存 `Guid`，探测前实时通过 `GetItemById` 拉取最新状态，避免脏数据覆盖、重复探测或误探已删除条目；统一过滤 `MediaType.Video` 与虚拟条目。\n  - 修复 `ExecuteSerializedProbeAsync` 先等冷却再校验是否需要探测的空等问题；将 `StartProbe` 的全库查询移出 `_lock` 锁外；完善 `Dispose` 生命周期与 `_probeGate` 释放保护。\n- **修复 DI 装饰器链式兼容问题**：`PluginServiceRegistrator` 改为 `LastOrDefault` 以兼容多插件同时装饰 `IMediaSourceManager`，并仅在拥有底层实例所有权时执行释放。\n- **修复控制台页面轮询泄漏与重复查库**：`configPage.js` 增加 `isViewActive` 生命周期守卫，杜绝离开页面后异步回调重启定时器；修复空闲态打开页面重复请求两次 `Summary` 及轮询出错未停止的问题。\n\n---",
         "targetAbi": "10.11.0.0",
