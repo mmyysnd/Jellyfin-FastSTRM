@@ -8,6 +8,14 @@
     "category": "General",
     "versions": [
       {
+        "version": "3.2.1.0",
+        "changelog": "### 🐛 Fixed (Bug 修复)\n- **修复多版本点播刷新备用 `.strm` 触发完整刮削、阻塞主版本与反复读盘问题**：\n  - 备用 `.strm` 换链刷新改为复用 `ProbeService` 直调内置 `ProbeProvider` 通道（通过延迟委托注入避免 DI 循环依赖），完全绕过远端元数据刮削与图片刷新。\n  - 多条换链备用版本改为并行刷新并增加 15 秒超时保护与 `ffprobe` 子进程精准回收，同时对单条异常做隔离（并补齐 Jellyfin 10.11.0 `GetPathProtocol` 空路径守卫），确保失效或挂起的备用版本不会拖死正常主版本起播。\n  - 备用 `.strm` 换链检测增加文件修改时间（`mtime`）剪枝，未修改的备用文件不再在每次点播时打开读盘；主版本保持实时精确校验。\n- **修复指向 `.iso` 光盘镜像的 `.strm` 重复无效探测与统计异常**：\n  - 统一识别 `.strm` 目标中的 `.iso` 链接（兼容 URL 路径、查询参数、百分号编码与本地/UNC 路径）。\n  - 控制台统计基于内存字段排除 `.iso` `.strm`，不再永久计为“缺少流信息”；增量探测、全量探测与入库自动探测跳过未换链的 `.iso` `.strm`，避免反复 60 秒超时阻塞。\n  - 起播与后台任务命中 `.iso` `.strm` 换链（含首次同步、`.iso -> 新 .iso` 及 `.mkv -> .iso`）时，仅清理旧内嵌流并本地同步 `ShortcutPath` 与 `DateModified` 后跳过 `ffprobe`；若从 `.iso` 换链为普通视频则正常放行探测。\n\n---",
+        "targetAbi": "10.11.0.0",
+        "sourceUrl": "https://github.com/mmyysnd/Jellyfin-FastSTRM/releases/download/v3.2.1/FastSTRM.zip",
+        "checksum": "f744cd761ba2cde2e986bc12d8a5f4de",
+        "timestamp": "2026-12-14T11:42:37Z"
+      },
+      {
         "version": "3.2.0.0",
         "changelog": "### ✨ Changed\n- 精简代码结构，清理冗余逻辑并优化细节实现。\n\n---",
         "targetAbi": "10.11.0.0",
