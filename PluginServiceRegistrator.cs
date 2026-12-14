@@ -31,7 +31,9 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<ILogger<MediaSourceInterceptor>>(),
             ownsInner,
             sp.GetRequiredService<ILibraryManager>(),
-            sp.GetRequiredService<IFileSystem>()));
+            sp.GetRequiredService<IFileSystem>(),
+            (item, timeout, ct) => sp.GetRequiredService<ProbeService>().ProbeItemAsync(item, timeout, ct),
+            targetChangeProvider: sp.GetRequiredService<StrmTargetChangeProvider>()));
         Decorate<IMediaEncoder>(serviceCollection, (sp, inner, ownsInner) => new ProbeMediaEncoder(
             inner, sp.GetRequiredService<ILogger<ProbeMediaEncoder>>(), ownsInner));
     }

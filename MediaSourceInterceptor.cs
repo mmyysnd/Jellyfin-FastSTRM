@@ -28,11 +28,16 @@ namespace FastSTRM;
 /// </summary>
 public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 {
+    internal static readonly TimeSpan DefaultAlternateRefreshTimeout = TimeSpan.FromSeconds(15);
+
     private readonly IMediaSourceManager _inner;
     private readonly ILogger<MediaSourceInterceptor> _logger;
     private readonly bool _ownsInner;
     private readonly ILibraryManager _libraryManager;
     private readonly IFileSystem _fileSystem;
+    private readonly StrmTargetChangeProvider _targetChangeProvider;
+    private readonly Func<BaseItem, TimeSpan, CancellationToken, Task> _alternateProbeExecutor;
+    private readonly TimeSpan _alternateRefreshTimeout;
     private bool _disposed;
 
     public MediaSourceInterceptor(
@@ -40,13 +45,19 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         ILogger<MediaSourceInterceptor> logger,
         bool ownsInner = true,
         ILibraryManager libraryManager = null,
-        IFileSystem fileSystem = null)
+        IFileSystem fileSystem = null,
+        Func<BaseItem, TimeSpan, CancellationToken, Task> alternateProbeExecutor = null,
+        TimeSpan? alternateRefreshTimeout = null,
+        StrmTargetChangeProvider targetChangeProvider = null)
     {
         _inner = inner;
         _logger = logger;
         _ownsInner = ownsInner;
         _libraryManager = libraryManager;
         _fileSystem = fileSystem;
+        _targetChangeProvider = targetChangeProvider;
+        _alternateProbeExecutor = alternateProbeExecutor;
+        _alternateRefreshTimeout = alternateRefreshTimeout ?? DefaultAlternateRefreshTimeout;
         _logger.LogInformation(
             "FastSTRM: MediaSourceInterceptor initialized (wrapping {InnerType}).",
             inner.GetType().Name);
@@ -71,12 +82,8 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
 
         if (allowMediaProbe && item is not null && IsStrmItem(item))
         {
-            if (CanSkipProbe(item))
+            if (await CanSkipProbeAsync(item, cancellationToken).ConfigureAwait(false))
             {
-                _logger.LogInformation(
-                    "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
-                    item.Name,
-                    item.RunTimeTicks);
                 allowMediaProbe = false;
             }
             else
@@ -96,7 +103,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         bool enablePathSubstitution,
         CancellationToken cancellationToken)
     {
-        if (_libraryManager is null || _fileSystem is null)
+        if (_libraryManager is null || (_alternateProbeExecutor is null && _fileSystem is null))
         {
             return;
         }
@@ -107,6 +114,9 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             return;
         }
 
+        List<BaseItem> changedAlternates = null;
+        HashSet<Guid> seenIds = null;
+
         foreach (var source in sources)
         {
             if (source.Type == MediaSourceType.Placeholder
@@ -116,30 +126,129 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
                 continue;
             }
 
-            var alt = _libraryManager.GetItemById(altId);
-            if (alt is null || alt.IsVirtualItem || !HasChangedStrmTarget(alt))
+            seenIds ??= new HashSet<Guid>();
+            if (!seenIds.Add(altId))
             {
                 continue;
             }
 
-            _logger.LogInformation(
-                "FastSTRM: Detected .strm content change for alternate version {Name}, refreshing before playback",
-                alt.Name);
+            var alt = _libraryManager.GetItemById(altId);
+            if (alt is null || alt.IsVirtualItem || !HasChangedStrmTarget(alt, skipIfUnmodified: true))
+            {
+                continue;
+            }
 
-            await alt.RefreshMetadata(
-                CreateProbeRefreshOptions(new DirectoryService(_fileSystem)),
+            changedAlternates ??= new List<BaseItem>();
+            changedAlternates.Add(alt);
+        }
+
+        if (changedAlternates is null)
+        {
+            return;
+        }
+
+        if (changedAlternates.Count == 1)
+        {
+            await RefreshAlternateStrmVersionAsync(changedAlternates[0], cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await Task.WhenAll(changedAlternates.Select(alt => RefreshAlternateStrmVersionAsync(alt, cancellationToken)))
+            .ConfigureAwait(false);
+    }
+
+    private async Task RefreshAlternateStrmVersionAsync(BaseItem alt, CancellationToken cancellationToken)
+    {
+        var itemName = alt.Name ?? alt.Path ?? alt.Id.ToString("N");
+        _logger.LogInformation(
+            "FastSTRM: Detected .strm content change for alternate version {Name}, refreshing before playback",
+            itemName);
+
+        try
+        {
+            if (_alternateProbeExecutor is not null)
+            {
+                await _alternateProbeExecutor(alt, _alternateRefreshTimeout, cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            await ProbeService.RunWithTimeoutAsync(
+                async probeCt =>
+                {
+                    var directoryService = new DirectoryService(_fileSystem);
+                    if (await TrySyncIsoStrmAsync(alt, directoryService, _targetChangeProvider, _logger, probeCt)
+                        .ConfigureAwait(false))
+                    {
+                        return false;
+                    }
+
+                    await alt.RefreshMetadata(CreateProbeRefreshOptions(directoryService), probeCt)
+                        .ConfigureAwait(false);
+                    return true;
+                },
+                itemName,
+                _alternateRefreshTimeout,
+                _logger,
                 cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "FastSTRM: Failed to refresh alternate version {Name}, continuing playback",
+                itemName);
         }
     }
 
-    private bool CanSkipProbe(BaseItem item)
+    private async Task<bool> CanSkipProbeAsync(BaseItem item, CancellationToken cancellationToken)
     {
+        string diskTarget = null;
+        var hasDiskTarget = item.IsShortcut && TryReadStrmTarget(item.Path, out diskTarget);
+        var effectiveTarget = hasDiskTarget ? diskTarget : item.ShortcutPath;
+
+        if (IsIsoTarget(effectiveTarget))
+        {
+            if (hasDiskTarget && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal))
+            {
+                try
+                {
+                    var directoryService = _fileSystem is not null ? new DirectoryService(_fileSystem) : null;
+                    await SyncIsoStrmTargetAsync(item, diskTarget, directoryService, _targetChangeProvider, _logger, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    item.ShortcutPath = diskTarget;
+                    _logger.LogWarning(
+                        ex,
+                        "FastSTRM: Failed to persist ISO .strm target for {Name}, continuing playback without ffprobe",
+                        item.Name ?? item.Path ?? item.Id.ToString("N"));
+                }
+            }
+            else
+            {
+                _logger.LogInformation("FastSTRM: Skipping ffprobe for ISO .strm {Name}", item.Name);
+            }
+
+            return true;
+        }
+
         if (!HasUsableStreamInfo(item, _inner))
         {
             return false;
         }
 
-        if (HasChangedStrmTarget(item))
+        if (hasDiskTarget && !string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal))
         {
             _logger.LogInformation(
                 "FastSTRM: Detected .strm content change for {Name}, allowing ffprobe to refresh",
@@ -147,6 +256,10 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             return false;
         }
 
+        _logger.LogInformation(
+            "FastSTRM: Skipping ffprobe for {Name} (RunTimeTicks={Ticks})",
+            item.Name,
+            item.RunTimeTicks);
         return true;
     }
 
@@ -177,6 +290,142 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
     internal static bool IsStrmItem(BaseItem item)
         => item.Path?.EndsWith(".strm", StringComparison.OrdinalIgnoreCase) == true;
 
+    internal static bool IsIsoTarget(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return false;
+        }
+
+        var trimmed = target.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return EndsWithIso(trimmed);
+        }
+
+        if (EndsWithIso(Uri.UnescapeDataString(uri.AbsolutePath)))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrEmpty(uri.Query))
+        {
+            return false;
+        }
+
+        foreach (var segment in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = segment.IndexOf('=');
+            var value = eq >= 0 ? segment[(eq + 1)..] : segment;
+            if (value.Length > 0 && EndsWithIso(Uri.UnescapeDataString(value.Replace('+', ' '))))
+            {
+                return true;
+            }
+        }
+
+        return false;
+
+        static bool EndsWithIso(string value)
+        {
+            var queryOrFragment = value.IndexOfAny(['?', '#']);
+            var path = (queryOrFragment >= 0 ? value.AsSpan(0, queryOrFragment) : value.AsSpan()).TrimEnd();
+            return path.EndsWith(".iso", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    internal static async Task<bool> TrySyncIsoStrmAsync(
+        BaseItem item,
+        IDirectoryService directoryService,
+        StrmTargetChangeProvider targetChangeProvider,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        if (!item.IsShortcut || !IsStrmItem(item))
+        {
+            return false;
+        }
+
+        if (!TryReadStrmTarget(item.Path, out var diskTarget))
+        {
+            return IsIsoTarget(item.ShortcutPath);
+        }
+
+        if (!IsIsoTarget(diskTarget))
+        {
+            return false;
+        }
+
+        if (!string.Equals(diskTarget, item.ShortcutPath, StringComparison.Ordinal))
+        {
+            await SyncIsoStrmTargetAsync(item, diskTarget, directoryService, targetChangeProvider, logger, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    private static async Task SyncIsoStrmTargetAsync(
+        BaseItem item,
+        string diskTarget,
+        IDirectoryService directoryService,
+        StrmTargetChangeProvider targetChangeProvider,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        targetChangeProvider?.Invalidate(item, cancellationToken);
+        item.ShortcutPath = diskTarget;
+        UpdateDateModified(item, directoryService);
+        await item.UpdateToRepositoryAsync(ItemUpdateType.MetadataImport, cancellationToken).ConfigureAwait(false);
+        logger.LogInformation(
+            "FastSTRM: Synced ISO .strm target for {Name} without ffprobe",
+            item.Name ?? item.Path ?? item.Id.ToString("N"));
+    }
+
+    internal static void UpdateDateModified(BaseItem item, IDirectoryService directoryService)
+    {
+        if (!item.IsFileProtocol || string.IsNullOrEmpty(item.Path))
+        {
+            return;
+        }
+
+        var lastWriteUtc = directoryService?.GetFile(item.Path)?.LastWriteTimeUtc
+            ?? (File.Exists(item.Path) ? File.GetLastWriteTimeUtc(item.Path) : DateTime.MinValue);
+        if (lastWriteUtc != DateTime.MinValue)
+        {
+            item.DateModified = lastWriteUtc;
+        }
+    }
+
+    internal static bool TryReadStrmTarget(string path, out string target)
+    {
+        target = null;
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            foreach (var rawLine in File.ReadLines(path))
+            {
+                var candidate = rawLine.Replace("\t", string.Empty, StringComparison.Ordinal).Trim();
+                if (candidate.Length > 0 && !candidate.StartsWith('#'))
+                {
+                    target = candidate;
+                    return true;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Ignore local read errors and fall back to cached state.
+            return false;
+        }
+    }
+
     internal static bool HasChangedStrmTarget(BaseItem item, bool skipIfUnmodified = false)
     {
         if (!item.IsShortcut || !IsStrmItem(item))
@@ -184,36 +433,26 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
             return false;
         }
 
-        try
+        if (skipIfUnmodified && item.DateModified != DateTime.MinValue)
         {
-            if (skipIfUnmodified && item.DateModified != DateTime.MinValue)
+            var lastWriteUtc = File.GetLastWriteTimeUtc(item.Path);
+            var modifiedUtc = item.DateModified.Kind == DateTimeKind.Local
+                ? item.DateModified.ToUniversalTime()
+                : item.DateModified;
+            if (lastWriteUtc != DateTime.MinValue
+                && Math.Abs((lastWriteUtc - modifiedUtc).TotalSeconds) < 1)
             {
-                var lastWriteUtc = File.GetLastWriteTimeUtc(item.Path);
-                if (lastWriteUtc != DateTime.MinValue
-                    && Math.Abs((lastWriteUtc - item.DateModified).TotalSeconds) < 1)
-                {
-                    return false;
-                }
+                return false;
             }
-
-            foreach (var rawLine in File.ReadLines(item.Path))
-            {
-                var target = rawLine.Replace("\t", string.Empty, StringComparison.Ordinal).Trim();
-
-                if (target.Length > 0 && !target.StartsWith('#'))
-                {
-                    return !string.Equals(target, item.ShortcutPath, StringComparison.Ordinal);
-                }
-            }
-
-            // A readable file with no target is different from a temporarily unreadable file.
-            return item.ShortcutPath is not null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+
+        if (!TryReadStrmTarget(item.Path, out var target))
         {
-            // Ignore local read errors and fall back to cached state.
             return false;
         }
+
+        // A readable file with no target is different from a temporarily unreadable file.
+        return !string.Equals(target, item.ShortcutPath, StringComparison.Ordinal);
     }
 
     // ── All remaining members: 100% delegation to _inner ──
@@ -270,7 +509,7 @@ public sealed class MediaSourceInterceptor : IMediaSourceManager, IDisposable
         => _inner.SupportsDirectStream(path, protocol);
 
     public MediaProtocol GetPathProtocol(string path)
-        => _inner.GetPathProtocol(path);
+        => string.IsNullOrEmpty(path) ? MediaProtocol.File : _inner.GetPathProtocol(path);
 
     public void SetDefaultAudioAndSubtitleStreamIndices(BaseItem item, MediaSourceInfo source, User user)
         => _inner.SetDefaultAudioAndSubtitleStreamIndices(item, source, user);

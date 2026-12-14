@@ -46,6 +46,7 @@ public sealed class ProbeService : IHostedService, IDisposable
     private readonly TimeSpan _playbackWaitInterval;
 
     private readonly object _lock = new();
+    private readonly object _probeProviderLock = new();
     private readonly SemaphoreSlim _probeGate = new(1, 1);
     private readonly Channel<(Guid ItemId, HashSet<Guid>? DiscoveredIds)> _autoProbeQueue =
         Channel.CreateUnbounded<(Guid, HashSet<Guid>?)>(new UnboundedChannelOptions { SingleReader = true });
@@ -171,14 +172,30 @@ public sealed class ProbeService : IHostedService, IDisposable
     // ── Public API ──
 
     /// <summary>
-    /// Returns a summary of .strm items in the library using in-memory fields
+    /// Returns a summary of probeable .strm items in the library using in-memory fields
     /// to avoid N+1 database queries and full-library disk I/O on large libraries.
+    /// Excludes .strm items targeting .iso disc images that ffprobe cannot probe.
     /// </summary>
     public (int Total, int Probed, int Unprobed) GetSummary()
     {
         var items = GetStrmItems();
-        int probed = items.Count(HasFastStreamInfo);
-        return (items.Count, probed, items.Count - probed);
+        int total = 0;
+        int probed = 0;
+        foreach (var item in items)
+        {
+            if (MediaSourceInterceptor.IsIsoTarget(item.ShortcutPath))
+            {
+                continue;
+            }
+
+            total++;
+            if (HasFastStreamInfo(item))
+            {
+                probed++;
+            }
+        }
+
+        return (total, probed, total - probed);
     }
 
     /// <summary>
@@ -320,10 +337,7 @@ public sealed class ProbeService : IHostedService, IDisposable
         try
         {
             var items = GetStrmItems();
-            if (isIncremental)
-            {
-                items = items.Where(i => !HasStreamInfo(i)).ToList();
-            }
+            items = items.Where(i => isIncremental ? !HasStreamInfo(i) : !IsUnchangedIsoStrm(i)).ToList();
 
             var itemEntries = items.Select(i => (i.Id, Name: GetItemName(i))).ToList();
             lock (_lock)
@@ -358,7 +372,7 @@ public sealed class ProbeService : IHostedService, IDisposable
                                 return null;
                             }
 
-                            if (isIncremental && HasStreamInfo(item))
+                            if (isIncremental ? HasStreamInfo(item) : IsUnchangedIsoStrm(item))
                             {
                                 return null;
                             }
@@ -449,14 +463,15 @@ public sealed class ProbeService : IHostedService, IDisposable
 
             onStartProbe(item);
 
+            var skippedRemoteProbe = false;
             try
             {
-                await ProbeItemAsync(item, ct).ConfigureAwait(false);
+                skippedRemoteProbe = !await ProbeItemAsync(item, ct).ConfigureAwait(false);
             }
             finally
             {
-                // Apply cooldown even if the probe threw a non-cancellation error, since a request was sent.
-                if (!ct.IsCancellationRequested)
+                // Apply cooldown even if a remote probe threw a non-cancellation error, since a request was sent.
+                if (!skippedRemoteProbe && !ct.IsCancellationRequested)
                 {
                     _completedProbeCount++;
                     var delay = CalculatePostProbeDelay(_configProvider(), _completedProbeCount);
@@ -491,82 +506,136 @@ public sealed class ProbeService : IHostedService, IDisposable
     /// Probes a single item with timeout protection and cleanup of its ffprobe process.
     /// Prefers invoking Jellyfin's built-in ProbeProvider directly to bypass remote metadata
     /// fetchers (TMDb/TVDb/OMDb), falling back to RefreshMetadata if unavailable.
+    /// Returns true if a remote probe was attempted, or false if handled locally (e.g. ISO .strm sync).
     /// </summary>
-    private async Task ProbeItemAsync(BaseItem item, CancellationToken ct)
+    private Task<bool> ProbeItemAsync(BaseItem item, CancellationToken ct)
+        => ProbeItemAsync(item, _probeTimeout, ct);
+
+    internal Task<bool> ProbeItemAsync(BaseItem item, TimeSpan timeout, CancellationToken ct)
+        => RunWithTimeoutAsync(
+            probeCt => RunProbeCoreAsync(item, probeCt),
+            GetItemName(item),
+            timeout,
+            _logger,
+            ct);
+
+    internal static async Task<bool> RunWithTimeoutAsync(
+        Func<CancellationToken, Task<bool>> probeAction,
+        string itemName,
+        TimeSpan timeout,
+        ILogger logger,
+        CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var probeCts = new CancellationTokenSource();
-        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var probeTask = RunProbeCoreAsync(item, probeCts.Token);
-
-        var waitDelay = _probeTimeout > TimeSpan.Zero ? _probeTimeout : Timeout.InfiniteTimeSpan;
-        var completed = await Task.WhenAny(probeTask, Task.Delay(waitDelay, waitCts.Token)).ConfigureAwait(false);
-
-        if (completed == probeTask)
-        {
-            waitCts.Cancel();
-            await probeTask.ConfigureAwait(false);
-            return;
-        }
-
-        probeCts.Cancel();
-
-        var itemName = GetItemName(item);
+        var probeCts = new CancellationTokenSource();
+        var disposeProbeCts = true;
         try
         {
-            await probeTask.WaitAsync(ProbeUnwindGracePeriod).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            _logger.LogWarning(
-                "FastSTRM: Probe task for {Name} did not unwind within {GraceSeconds:0.#}s after cancellation",
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            // Flows through the native provider so ProbeMediaEncoder kills only this probe's ffprobe on timeout/cancel.
+            var previousToken = ProbeMediaEncoder.BackgroundProbeToken.Value;
+            ProbeMediaEncoder.BackgroundProbeToken.Value = probeCts.Token;
+            Task<bool> probeTask;
+            try
+            {
+                probeTask = probeAction(probeCts.Token);
+            }
+            finally
+            {
+                ProbeMediaEncoder.BackgroundProbeToken.Value = previousToken;
+            }
+
+            var waitDelay = timeout > TimeSpan.Zero ? timeout : Timeout.InfiniteTimeSpan;
+            var completed = await Task.WhenAny(probeTask, Task.Delay(waitDelay, waitCts.Token)).ConfigureAwait(false);
+
+            if (completed == probeTask)
+            {
+                waitCts.Cancel();
+                return await probeTask.ConfigureAwait(false);
+            }
+
+            probeCts.Cancel();
+
+            try
+            {
+                await probeTask.WaitAsync(ProbeUnwindGracePeriod).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                disposeProbeCts = false;
+                _ = probeTask.ContinueWith(
+                    static (t, state) =>
+                    {
+                        _ = t.Exception;
+                        ((CancellationTokenSource)state!).Dispose();
+                    },
+                    probeCts,
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                logger.LogWarning(
+                    "FastSTRM: Probe task for {Name} did not unwind within {GraceSeconds:0.#}s after cancellation",
+                    itemName,
+                    ProbeUnwindGracePeriod.TotalSeconds);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                logger.LogDebug(ex, "FastSTRM: Probe for {Name} exited after cancellation", itemName);
+            }
+            catch (Exception)
+            {
+                // Expected cancellation or post-kill ffprobe failure.
+            }
+
+            if (ct.IsCancellationRequested)
+            {
+                logger.LogInformation("FastSTRM: Cancelled probe for {Name}", itemName);
+                throw new OperationCanceledException(ct);
+            }
+
+            logger.LogWarning(
+                "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s, skipping",
                 itemName,
-                ProbeUnwindGracePeriod.TotalSeconds);
+                timeout.TotalSeconds);
+            return true;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+        finally
         {
-            _logger.LogDebug(ex, "FastSTRM: Probe for {Name} exited after cancellation", itemName);
+            if (disposeProbeCts)
+            {
+                probeCts.Dispose();
+            }
         }
-        catch (Exception)
-        {
-            // Expected cancellation or post-kill ffprobe failure.
-        }
-
-        if (ct.IsCancellationRequested)
-        {
-            _logger.LogInformation("FastSTRM: Cancelled probe for {Name}", itemName);
-            throw new OperationCanceledException(ct);
-        }
-
-        _logger.LogWarning(
-            "FastSTRM: Probe timed out for {Name} after {TimeoutSeconds:0.#}s, skipping",
-            itemName,
-            _probeTimeout.TotalSeconds);
     }
 
-    private async Task RunProbeCoreAsync(BaseItem item, CancellationToken ct)
+    private async Task<bool> RunProbeCoreAsync(BaseItem item, CancellationToken ct)
     {
         if (_probeExecutor is not null)
         {
             await _probeExecutor(item, ct).ConfigureAwait(false);
-            return;
+            return true;
         }
-
-        // This value flows through the native provider only for this background job.
-        ProbeMediaEncoder.BackgroundProbeToken.Value = ct;
 
         var directoryService = _fileSystem is not null
             ? new DirectoryService(_fileSystem)
             : _fallbackDirectoryService!;
 
+        if (await MediaSourceInterceptor.TrySyncIsoStrmAsync(item, directoryService, _targetChangeProvider, _logger, ct)
+            .ConfigureAwait(false))
+        {
+            return false;
+        }
+
         var refreshOptions = MediaSourceInterceptor.CreateProbeRefreshOptions(directoryService);
 
         if (await TryDirectProbeAsync(item, refreshOptions, directoryService, ct).ConfigureAwait(false))
         {
-            return;
+            return true;
         }
 
         await item.RefreshMetadata(refreshOptions, ct).ConfigureAwait(false);
+        return true;
     }
 
     private async Task<bool> TryDirectProbeAsync(
@@ -611,15 +680,7 @@ public sealed class ProbeService : IHostedService, IDisposable
 
         if (updateType > ItemUpdateType.None)
         {
-            if (video.IsFileProtocol && !string.IsNullOrEmpty(video.Path))
-            {
-                var file = directoryService.GetFile(video.Path);
-                if (file is not null)
-                {
-                    video.DateModified = file.LastWriteTimeUtc;
-                }
-            }
-
+            MediaSourceInterceptor.UpdateDateModified(video, directoryService);
             await video.UpdateToRepositoryAsync(updateType, ct).ConfigureAwait(false);
         }
 
@@ -628,29 +689,37 @@ public sealed class ProbeService : IHostedService, IDisposable
 
     private ICustomMetadataProvider<Video>? ResolveProbeProvider(Video video)
     {
-        if (!_probeProviderResolved)
+        if (Volatile.Read(ref _probeProviderResolved))
         {
-            if (_providerManager is not null)
-            {
-                var libraryOptions = _libraryManager.GetLibraryOptions(video);
-                _probeProvider = _providerManager
-                    .GetMetadataProviders<Video>(video, libraryOptions)
-                    .OfType<ICustomMetadataProvider<Video>>()
-                    .FirstOrDefault(p => string.Equals(p.GetType().Name, "ProbeProvider", StringComparison.Ordinal));
-            }
-
-            _probeProviderResolved = true;
-            if (_probeProvider is not null)
-            {
-                _logger.LogInformation("FastSTRM: Resolved direct probe provider {Provider}", _probeProvider.GetType().FullName);
-            }
-            else
-            {
-                _logger.LogWarning("FastSTRM: ProbeProvider not found, falling back to RefreshMetadata");
-            }
+            return _probeProvider;
         }
 
-        return _probeProvider;
+        lock (_probeProviderLock)
+        {
+            if (!_probeProviderResolved)
+            {
+                if (_providerManager is not null)
+                {
+                    var libraryOptions = _libraryManager.GetLibraryOptions(video);
+                    _probeProvider = _providerManager
+                        .GetMetadataProviders<Video>(video, libraryOptions)
+                        .OfType<ICustomMetadataProvider<Video>>()
+                        .FirstOrDefault(p => string.Equals(p.GetType().Name, "ProbeProvider", StringComparison.Ordinal));
+                }
+
+                Volatile.Write(ref _probeProviderResolved, true);
+                if (_probeProvider is not null)
+                {
+                    _logger.LogInformation("FastSTRM: Resolved direct probe provider {Provider}", _probeProvider.GetType().FullName);
+                }
+                else
+                {
+                    _logger.LogWarning("FastSTRM: ProbeProvider not found, falling back to RefreshMetadata");
+                }
+            }
+
+            return _probeProvider;
+        }
     }
 
     private async Task WaitForAutoProbeDebounceAsync(CancellationToken ct)
@@ -787,15 +856,20 @@ public sealed class ProbeService : IHostedService, IDisposable
     private static string GetItemName(BaseItem item, string fallback = "")
         => item.Name ?? item.Path ?? fallback;
 
+    private static bool IsUnchangedIsoStrm(BaseItem item)
+        => MediaSourceInterceptor.IsIsoTarget(item.ShortcutPath)
+           && !MediaSourceInterceptor.HasChangedStrmTarget(item, skipIfUnmodified: true);
+
     private static bool HasFastStreamInfo(BaseItem item)
         => item.RunTimeTicks is > 0
            && (!item.IsShortcut || !string.IsNullOrEmpty(item.ShortcutPath))
            && item.Width > 0;
 
     private static bool HasStreamInfo(BaseItem item)
-        => BaseItem.MediaSourceManager is { } mediaSourceManager
-           && MediaSourceInterceptor.HasUsableStreamInfo(item, mediaSourceManager)
-           && !MediaSourceInterceptor.HasChangedStrmTarget(item, skipIfUnmodified: true);
+        => IsUnchangedIsoStrm(item)
+           || (BaseItem.MediaSourceManager is { } mediaSourceManager
+               && MediaSourceInterceptor.HasUsableStreamInfo(item, mediaSourceManager)
+               && !MediaSourceInterceptor.HasChangedStrmTarget(item, skipIfUnmodified: true));
 
     public void Dispose()
     {
